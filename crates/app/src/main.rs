@@ -9,7 +9,7 @@ use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
     App, AppSpec, Color, Cx, Easing, El, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, Shadow,
-    TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, rule, text, text_input,
+    PointerPress, TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, rule, text, text_input,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -44,6 +44,14 @@ enum SidePanel {
     Review,
     Files,
     File(String),
+    Terminal,
+}
+
+#[derive(Clone)]
+enum ContextMenuTarget {
+    SessionTab(usize),
+    Workspace(String),
+    ChatArea,
 }
 
 fn run_git(root: &str, args: &[&str]) -> String {
@@ -115,6 +123,7 @@ enum UiEvent {
         output_tokens: u64,
     },
     ChatError(String),
+    TermOutput { cmd: String, output: String, exit_code: i32 },
 }
 
 struct State {
@@ -143,6 +152,11 @@ struct State {
     side_panel: Option<SidePanel>,
     panel_body: String,
     panel_files: Vec<String>,
+    term_input: TextEdit,
+    term_output: String,
+    term_running: bool,
+    term_cwd: Option<String>,
+    context_menu: Option<(f32, f32, ContextMenuTarget)>,
     status: String,
     rx: Receiver<UiEvent>,
     tx: Sender<UiEvent>,
@@ -217,6 +231,11 @@ impl State {
             side_panel: None,
             panel_body: String::new(),
             panel_files: Vec::new(),
+            term_input: TextEdit::new(""),
+            term_output: String::new(),
+            term_running: false,
+            term_cwd: None,
+            context_menu: None,
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
             } else {
@@ -326,6 +345,11 @@ impl State {
         let root = self.local_root();
         match (&panel, root) {
             (SidePanel::Launcher, _) => {}
+            (SidePanel::Terminal, r) => {
+                if self.term_cwd.is_none() {
+                    self.term_cwd = r.or_else(|| std::env::var("HOME").ok());
+                }
+            }
             (_, None) => {
                 self.panel_body = "Workspace not available on this machine.".to_string();
                 self.panel_files.clear();
@@ -363,7 +387,96 @@ impl State {
         self.side_panel = Some(panel);
     }
 
+    fn run_term_cmd(&mut self) {
+        let cmd = self.term_input.text.trim().to_string();
+        if cmd.is_empty() || self.term_running {
+            return;
+        }
+        self.term_input = TextEdit::new("");
+        if cmd == "clear" {
+            self.term_output.clear();
+            return;
+        }
+        let cwd = self
+            .term_cwd
+            .clone()
+            .or_else(|| self.local_root())
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_else(|| ".".to_string());
+        if let Some(rest) = cmd.strip_prefix("cd ") {
+            let target = rest.trim().trim_matches('"').trim_matches('\'');
+            let next = if target == "~" || target.is_empty() {
+                std::env::var("HOME").unwrap_or_else(|_| cwd.clone())
+            } else if let Some(sub) = target.strip_prefix("~/") {
+                let home = std::env::var("HOME").unwrap_or_else(|_| cwd.clone());
+                std::path::Path::new(&home).join(sub).to_string_lossy().into_owned()
+            } else {
+                std::path::Path::new(&cwd).join(target).to_string_lossy().into_owned()
+            };
+            if std::path::Path::new(&next).is_dir() {
+                let canon = std::fs::canonicalize(&next)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(next);
+                self.term_cwd = Some(canon.clone());
+                self.term_output.push_str(&format!("$ {cmd}
+{canon}
+"));
+            } else {
+                self.term_output.push_str(&format!("$ {cmd}
+cd: no such directory: {target}
+"));
+            }
+            return;
+        }
+        self.term_running = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let res = tokio::process::Command::new("/bin/sh")
+                .arg("-lc")
+                .arg(&cmd)
+                .current_dir(&cwd)
+                .output()
+                .await;
+            let (output, exit_code) = match res {
+                Ok(o) => {
+                    let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    if !err.is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&err);
+                    }
+                    (combined, o.status.code().unwrap_or(-1))
+                }
+                Err(e) => (format!("error: {e}"), -1),
+            };
+            let _ = tx.send(UiEvent::TermOutput { cmd, output, exit_code });
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+    }
+
+    fn close_session(&mut self, idx: usize) {
+        if self.sessions.len() <= 1 || idx >= self.sessions.len() {
+            return;
+        }
+        self.sessions.remove(idx);
+        if self.active_session >= self.sessions.len() {
+            self.active_session = self.sessions.len() - 1;
+        }
+        self.persist();
+    }
+
     fn handle_key(&mut self, ev: &KeyEvent) -> bool {
+        if ev.key == Key::Escape && self.context_menu.is_some() {
+            self.context_menu = None;
+            return true;
+        }
         if ev.mods.ctrl && ev.mods.cmd {
             if let Key::Text(t) = &ev.key {
                 let t = t.to_lowercase();
@@ -373,6 +486,18 @@ impl State {
                 }
                 if t == "p" {
                     self.open_panel(SidePanel::Files);
+                    return true;
+                }
+            }
+        }
+        if ev.mods.ctrl && ev.mods.alt {
+            if let Key::Text(t) = &ev.key {
+                if t.eq_ignore_ascii_case("t") {
+                    if matches!(self.side_panel, Some(SidePanel::Terminal)) {
+                        self.side_panel = None;
+                    } else {
+                        self.open_panel(SidePanel::Terminal);
+                    }
                     return true;
                 }
             }
@@ -765,6 +890,25 @@ impl State {
                         self.dispatch_prompt(next);
                     } else {
                         self.status = "Ready".to_string();
+                    }
+                }
+                UiEvent::TermOutput { cmd, output, exit_code } => {
+                    self.term_running = false;
+                    self.term_output.push_str(&format!("$ {cmd}
+"));
+                    if !output.is_empty() {
+                        self.term_output.push_str(&output);
+                        if !output.ends_with('\n') {
+                            self.term_output.push('\n');
+                        }
+                    }
+                    if exit_code != 0 {
+                        self.term_output.push_str(&format!("[exit {exit_code}]
+"));
+                    }
+                    if self.term_output.len() > 80_000 {
+                        let cut = self.term_output.len() - 60_000;
+                        self.term_output = self.term_output[cut..].to_string();
                     }
                 }
                 UiEvent::ChatError(err) => {
@@ -1524,6 +1668,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 s.persist();
             })
+            .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+                s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
+            })
             .child(workspace_badge(ws_label, ws_px, dark))
             .child(text(short_title).font(LABEL_SM).color(if is_active { fg } else { muted }));
         if is_active {
@@ -1573,9 +1720,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             hover_bg,
             pressed_bg,
         )
-        .on_press(move |s: &mut State| {
-            s.active_workspace = Some(id.clone());
-            s.tab = Tab::Chat;
+        .on_press({
+            let id = id.clone();
+            move |s: &mut State| {
+                s.active_workspace = Some(id.clone());
+                s.tab = Tab::Chat;
+            }
+        })
+        .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+            s.context_menu = Some((p.x, p.y, ContextMenuTarget::Workspace(id.clone())));
         });
         ws_list = ws_list.child(item);
     }
@@ -2167,6 +2320,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .radius(10.0)
         .fill(bg)
         .border(1.0, border)
+        .on_secondary_press(|s: &mut State, p: PointerPress, _tx: &mut Tx| {
+            s.context_menu = Some((p.x, p.y, ContextMenuTarget::ChatArea));
+        })
         .child(main_content);
 
     let mut body = row().w_full().grow(1.0).min_h(0.0).pr(8.0).pb(8.0);
@@ -2219,7 +2375,58 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             SidePanel::Launcher => col().w_full().grow(1.0).min_h(0.0).px(24.0).pt(48.0).gap(12.0)
                 .child(launcher("launch-review", &ic::REVIEW, "Review", "⌃⌘R", SidePanel::Review))
                 .child(launcher("launch-files", &ic::CODE_LINES, "Open file", "⌃⌘P", SidePanel::Files))
-                .child(launcher("launch-terminal", &ic::CONSOLE, "Terminal (soon)", "⌃⌥T", SidePanel::Launcher)),
+                .child(launcher("launch-terminal", &ic::CONSOLE, "Terminal", "⌃⌥T", SidePanel::Terminal)),
+            SidePanel::Terminal => {
+                let cwd_label = s
+                    .term_cwd
+                    .as_deref()
+                    .or_else(|| s.active_workspace_info().map(|w| w.root.as_str()))
+                    .unwrap_or("~");
+                let short_cwd = std::path::Path::new(cwd_label)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(cwd_label);
+                let out_md = if s.term_output.is_empty() {
+                    format!("```sh
+# Ready in {short_cwd}
+```")
+                } else {
+                    format!("```sh
+{}
+```", s.term_output.trim_end())
+                };
+                let md = Markdown::new(out_md).key("panel-term-md").selectable(true).build(k);
+                let term_input = text_input(&s.term_input, LABEL_SM)
+                    .key("panel-term-input")
+                    .placeholder(if s.term_running { "Running..." } else { "Run shell command..." }, muted)
+                    .color(fg)
+                    .single_line()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .clip_x()
+                    .on_edit(|s: &mut State| &mut s.term_input)
+                    .on_submit(|s: &mut State, _| s.run_term_cmd());
+                let prompt_bar = row()
+                    .w_full()
+                    .h(36.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(surface_raised)
+                    .border(1.0, border)
+                    .radius(8.0)
+                    .child(text("$").font(LABEL).color(muted))
+                    .child(term_input);
+                col().w_full().grow(1.0).min_h(0.0)
+                    .child(header(format!("Terminal · {short_cwd}")))
+                    .child(
+                        col().w_full().grow(1.0).min_h(0.0).px(12.0).pb(8.0)
+                            .child(md)
+                            .scroll(ScrollSpec { stick_bottom: true }),
+                    )
+                    .child(el().w_full().px(12.0).pb(12.0).child(prompt_bar))
+            }
             SidePanel::Files => {
                 let mut list = col().key("panel-files").w_full().gap(1.0).px(8.0);
                 for f in &s.panel_files {
@@ -2256,25 +2463,134 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(titlebar)
         .child(body);
 
+    let mut layered = el().w_full().h_full().child(root);
     if s.picker_open {
-        el()
+        layered = layered.child(workspace_picker_modal(
+            s,
+            dark,
+            bg,
+            surface_raised,
+            border,
+            fg,
+            muted,
+            hover_bg,
+            pressed_bg,
+        ));
+    }
+    if let Some((mx, my, target)) = s.context_menu.clone() {
+        let ctx_row = |key: &'static str, glyph: &'static Icon, label: &'static str, hint: &'static str| {
+            row()
+                .key(key)
+                .role("button")
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(hover_bg)
+                .press(pressed_bg)
+                .child(icon(glyph, 14.0).color(muted))
+                .child(text(label).font(LABEL_SM).color(fg).grow(1.0).shrink().min_w(0.0))
+                .child(text(hint).font(BADGE).color(muted))
+        };
+        let mut menu = col()
+            .key("context-menu-card")
+            .w(210.0)
+            .px(4.0)
+            .py(4.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(surface_raised)
+            .border(1.0, border)
+            .shadow(8.0, 24.0, Color::srgb_u8(0, 0, 0).alpha(0.35));
+        match target {
+            ContextMenuTarget::SessionTab(idx) => {
+                menu = menu
+                    .child(ctx_row("cm-new", &ic::PLUS, "New session", "").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.create_session();
+                    }))
+                    .child(ctx_row("cm-review", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.open_panel(SidePanel::Review);
+                    }))
+                    .child(ctx_row("cm-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.open_panel(SidePanel::Terminal);
+                    }))
+                    .child(ctx_row("cm-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.open_panel(SidePanel::Files);
+                    }));
+                if s.sessions.len() > 1 {
+                    menu = menu.child(ctx_row("cm-close", &ic::CLOSE, "Close tab", "").on_press(move |s: &mut State| {
+                        s.context_menu = None;
+                        s.close_session(idx);
+                    }));
+                }
+            }
+            ContextMenuTarget::Workspace(ws_id) => {
+                let wid1 = ws_id.clone();
+                let wid2 = ws_id.clone();
+                let wid3 = ws_id.clone();
+                menu = menu
+                    .child(ctx_row("cm-ws-new", &ic::PLUS, "New session here", "").on_press(move |s: &mut State| {
+                        s.context_menu = None;
+                        s.active_workspace = Some(wid1.clone());
+                        s.create_session();
+                    }))
+                    .child(ctx_row("cm-ws-rev", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(move |s: &mut State| {
+                        s.context_menu = None;
+                        s.active_workspace = Some(wid2.clone());
+                        s.open_panel(SidePanel::Review);
+                    }))
+                    .child(ctx_row("cm-ws-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(move |s: &mut State| {
+                        s.context_menu = None;
+                        s.active_workspace = Some(wid3.clone());
+                        s.open_panel(SidePanel::Terminal);
+                    }));
+            }
+            ContextMenuTarget::ChatArea => {
+                menu = menu
+                    .child(ctx_row("cm-chat-new", &ic::PLUS, "New session", "").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.create_session();
+                    }))
+                    .child(ctx_row("cm-chat-ws", &ic::MAGNIFYING_GLASS, "Switch workspace", "⌘K").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.open_picker();
+                    }))
+                    .child(ctx_row("cm-chat-rev", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.open_panel(SidePanel::Review);
+                    }))
+                    .child(ctx_row("cm-chat-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.open_panel(SidePanel::Terminal);
+                    }))
+                    .child(ctx_row("cm-chat-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.open_panel(SidePanel::Files);
+                    }))
+                    .child(ctx_row("cm-chat-panel", &ic::LAYOUT_RIGHT, "Toggle right panel", "").on_press(|s: &mut State| {
+                        s.context_menu = None;
+                        s.side_panel = if s.side_panel.is_some() { None } else { Some(SidePanel::Launcher) };
+                    }));
+            }
+        }
+        let scrim = el()
+            .key("context-menu-scrim")
+            .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .child(root)
-            .child(workspace_picker_modal(
-                s,
-                dark,
-                bg,
-                surface_raised,
-                border,
-                fg,
-                muted,
-                hover_bg,
-                pressed_bg,
-            ))
-    } else {
-        root
+            .on_press(|s: &mut State| s.context_menu = None)
+            .on_secondary_press(|s: &mut State, _: PointerPress, _tx: &mut Tx| s.context_menu = None);
+        layered = layered
+            .child(scrim)
+            .child(menu.absolute(mx.max(8.0), my.max(8.0)));
     }
+    layered
 }
 
 fn main() {
