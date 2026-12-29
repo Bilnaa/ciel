@@ -94,6 +94,29 @@ struct Message {
     input_tokens: u64,
 }
 
+fn now_ts() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn relative_age(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let d = now_ts() - ts;
+    if d < 60 {
+        "now".to_string()
+    } else if d < 3600 {
+        format!("{}m", d / 60)
+    } else if d < 86_400 {
+        format!("{}h", d / 3600)
+    } else {
+        format!("{}d", d / 86_400)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct SessionRecord {
     key: String,
@@ -101,6 +124,8 @@ struct SessionRecord {
     session_id: Option<String>,
     workspace_id: Option<String>,
     messages: Vec<Message>,
+    #[serde(default)]
+    updated_at: i64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -183,6 +208,7 @@ fn new_session_record(workspace_id: Option<String>) -> SessionRecord {
         session_id: None,
         workspace_id,
         messages: Vec::new(),
+        updated_at: now_ts(),
     }
 }
 
@@ -741,6 +767,7 @@ cd: no such directory: {target}
             let sess = self.current_session_mut();
             if sess.messages.is_empty() {
                 sess.title = prompt.chars().take(34).collect();
+                sess.updated_at = now_ts();
             }
             sess.workspace_id = ws.clone();
             let next_id = sess.messages.len();
@@ -1832,7 +1859,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .radius(4.0)
                     .hover(hover_bg)
                     .on_press(|s: &mut State| s.close_selected_sessions())
-                    .child(text("Delete").font(BADGE).color(Color::srgb_u8(239, 68, 68))),
+                    .child(text("Close").font(BADGE).color(Color::srgb_u8(239, 68, 68))),
             )
             .child(
                 el().key("bulk-clear")
@@ -1849,26 +1876,45 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             );
         sess_list = sess_list.child(bulk_bar);
     }
-    for (idx, sess) in s.sessions.iter().enumerate() {
+    let accent = Color::srgb_u8(99, 102, 241);
+    for idx in 0..s.sessions.len() {
         let selected = idx == s.active_session && s.tab == Tab::Chat;
         let is_multi = s.selected_sessions.contains(&idx);
-        let accent = Color::srgb_u8(99, 102, 241);
+        let (key, title, updated_at, ws_id) = {
+            let sess = &s.sessions[idx];
+            (
+                sess.key.clone(),
+                sess.title.clone(),
+                sess.updated_at,
+                sess.workspace_id.clone(),
+            )
+        };
+        let ws_info = ws_id
+            .as_deref()
+            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid));
+        let ws_label = ws_info
+            .map(|w| w.name.as_str())
+            .or(ws_id.as_deref())
+            .unwrap_or("HD");
+        let ws_px = ws_info.and_then(|w| s.project_icons.get(&w.root).and_then(|o| o.as_ref()));
+        let age = relative_age(updated_at);
         let mut item = row()
-            .key(format!("sess-{}", sess.key))
+            .key(format!("sess-{key}"))
             .role("button")
-            .h(28.0)
+            .h(30.0)
             .w_full()
-            .px(8.0)
+            .px(6.0)
+            .gap(8.0)
             .center_y()
             .radius(6.0)
             .fill(if is_multi {
-                accent.alpha(0.20)
+                accent.alpha(0.26)
             } else if selected {
                 pressed_bg
             } else {
                 Color::TRANSPARENT
             })
-            .hover(if selected || is_multi { Color::TRANSPARENT } else { hover_bg })
+            .hover(if is_multi { Color::TRANSPARENT } else { hover_bg })
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let m = tx.mods();
                 s.click_session(idx, m.shift, m.cmd || m.ctrl);
@@ -1876,9 +1922,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                 s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
             })
-            .child(text(sess.title.clone()).font(LABEL).color(if selected || is_multi { fg } else { muted }));
+            .child(workspace_badge(ws_label, ws_px, dark))
+            .child(
+                text(title)
+                    .font(LABEL)
+                    .color(if selected || is_multi { fg } else { muted })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(text(age).font(BADGE).color(muted));
         if is_multi {
-            item = item.border(1.0, accent.alpha(0.55));
+            item = item.border(1.0, accent.alpha(0.75));
         }
         sess_list = sess_list.child(item);
     }
@@ -2632,6 +2688,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .shadow(8.0, 24.0, Color::srgb_u8(0, 0, 0).alpha(0.35));
         match target {
             ContextMenuTarget::SessionTab(idx) => {
+                if s.selected_sessions.len() > 1 {
+                    menu = menu.child(
+                        row()
+                            .key("cm-sel-caption")
+                            .w_full()
+                            .h(24.0)
+                            .px(10.0)
+                            .center_y()
+                            .child(
+                                text(format!("{} sessions selected", s.selected_sessions.len()))
+                                    .font(BADGE)
+                                    .color(muted),
+                            ),
+                    )
+                    .child(rule(1.0, border));
+                }
                 menu = menu
                     .child(ctx_row("cm-new", &ic::PLUS, "New session", "").on_press(|s: &mut State| {
                         s.context_menu = None;
@@ -2669,7 +2741,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     s.close_selected_sessions();
                                 })
                                 .child(icon(&ic::CLOSE, 14.0).color(Color::srgb_u8(239, 68, 68)))
-                                .child(text(format!("Close {count} selected")).font(LABEL_SM).color(Color::srgb_u8(239, 68, 68))),
+                                .child(text(format!("Close ({count})")).font(LABEL_SM).color(Color::srgb_u8(239, 68, 68))),
                         )
                         .child(ctx_row("cm-clear-sel", &ic::CLOSE, "Clear selection", "Esc").on_press(|s: &mut State| {
                             s.context_menu = None;
@@ -2768,6 +2840,7 @@ fn main() {
                 title: "Run tests & check diff".to_string(),
                 session_id: None,
                 workspace_id: Some("workstation-mobile".to_string()),
+                updated_at: now_ts(),
                 messages: vec![
                     Message {
                         id: 0,
