@@ -8,8 +8,9 @@ use hermes_desk_core::config::Config;
 use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
-    App, AppSpec, Color, Cx, Easing, El, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, Shadow,
-    PointerPress, TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, rule, text, text_input,
+    App, AppSpec, Color, Cursor, Cx, Drag, Easing, El, Icon, Key, KeyEvent, LoopSpec, Phase,
+    ScrollSpec, Shadow, PointerPress, TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon,
+    row, rule, text, text_input,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -29,6 +30,12 @@ const KEYCAP: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05);
 const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 
 const SIDEBAR_W: f32 = 240.0;
+/// OpenCode `SESSION_MIN_W` (width.rs): the chat column never shrinks below this.
+const CHAT_MIN_W: f32 = 400.0;
+/// OpenCode `SIDE_PANE_MIN_W`.
+const SIDE_MIN_W: f32 = 320.0;
+/// OpenCode `SESSION_DEFAULT_W`: default chat width, the side region taking the remainder.
+const CHAT_DEFAULT_W: f32 = 600.0;
 const DOCK_MAX_W: f32 = 720.0;
 const COMPOSER_RADIUS: f32 = 10.0;
 const TITLEBAR_H: f32 = 36.0;
@@ -135,6 +142,8 @@ struct PersistedState {
     sessions: Vec<SessionRecord>,
     active_session: usize,
     dark_override: Option<bool>,
+    #[serde(default)]
+    side_w: f32,
 }
 
 enum UiEvent {
@@ -151,6 +160,117 @@ enum UiEvent {
     },
     ChatError(String),
     TermOutput { cmd: String, output: String, exit_code: i32 },
+    TermChunk(String),
+}
+
+/// One interactive shell hosted in a real PTY (`portable-pty`), the way OpenCode's terminal
+/// pane keeps a persistent shell per tab instead of running one command at a time.
+struct TermSession {
+    writer: Mutex<Box<dyn std::io::Write + Send>>,
+    master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
+    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+}
+
+/// Strips ANSI/VT escape sequences from a PTY chunk and applies carriage returns, so raw
+/// terminal bytes can be rendered as plain text lines.
+fn sanitize_term_chunk(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') | Some('P') | Some('^') | Some('_') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if n == '\u{07}' {
+                            break;
+                        }
+                        if n == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(other) => {
+                    chars.next();
+                    let _ = other;
+                }
+                None => {}
+            },
+            '\r' => {
+                // Carriage return rewrites the current line from its start.
+                if let Some(pos) = out.rfind('\n') {
+                    out.truncate(pos + 1);
+                } else {
+                    out.clear();
+                }
+            }
+            '\u{08}' => {
+                out.pop();
+            }
+            '\u{07}' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn spawn_term_session(
+    cwd: &str,
+    tx: Sender<UiEvent>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) -> std::result::Result<TermSession, String> {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    let pair = native_pty_system()
+        .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
+        .map_err(|e| e.to_string())?;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.arg("-l");
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    drop(pair.slave);
+    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = sanitize_term_chunk(&String::from_utf8_lossy(&buf[..n]));
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if tx.send(UiEvent::TermChunk(chunk)).is_err() {
+                        break;
+                    }
+                    if let Ok(g) = waker.lock() {
+                        if let Some(w) = g.as_ref() {
+                            w();
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(TermSession {
+        writer: Mutex::new(writer),
+        master: Mutex::new(pair.master),
+        child: Mutex::new(child),
+    })
 }
 
 struct State {
@@ -183,11 +303,15 @@ struct State {
     term_output: String,
     term_running: bool,
     term_cwd: Option<String>,
+    term_session: Option<Arc<TermSession>>,
     context_menu: Option<(f32, f32, ContextMenuTarget)>,
     selected_sessions: std::collections::HashSet<usize>,
     selection_anchor: Option<usize>,
     dropdown_anchor: Option<&'static str>,
     panel_menu_open: bool,
+    side_w: f32,
+    side_drag: Option<f32>,
+    side_eff: std::cell::Cell<f32>,
     dd_query: TextEdit,
     status: String,
     rx: Receiver<UiEvent>,
@@ -268,11 +392,15 @@ impl State {
             term_output: String::new(),
             term_running: false,
             term_cwd: None,
+            term_session: None,
             context_menu: None,
             selected_sessions: std::collections::HashSet::new(),
             selection_anchor: None,
             dropdown_anchor: None,
             panel_menu_open: false,
+            side_w: saved.side_w,
+            side_drag: None,
+            side_eff: std::cell::Cell::new(480.0),
             dd_query: TextEdit::new(""),
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
@@ -295,6 +423,7 @@ impl State {
             sessions: self.sessions.clone(),
             active_session: self.active_session,
             dark_override: self.dark_override,
+            side_w: self.side_w,
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(path, json);
@@ -436,77 +565,37 @@ impl State {
     }
 
     fn run_term_cmd(&mut self) {
-        let cmd = self.term_input.text.trim().to_string();
-        if cmd.is_empty() || self.term_running {
+        let cmd = self.term_input.text.clone();
+        if cmd.trim().is_empty() {
             return;
         }
         self.term_input = TextEdit::new("");
-        if cmd == "clear" {
-            self.term_output.clear();
-            return;
-        }
-        let cwd = self
-            .term_cwd
-            .clone()
-            .or_else(|| self.local_root())
-            .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_else(|| ".".to_string());
-        if let Some(rest) = cmd.strip_prefix("cd ") {
-            let target = rest.trim().trim_matches('"').trim_matches('\'');
-            let next = if target == "~" || target.is_empty() {
-                std::env::var("HOME").unwrap_or_else(|_| cwd.clone())
-            } else if let Some(sub) = target.strip_prefix("~/") {
-                let home = std::env::var("HOME").unwrap_or_else(|_| cwd.clone());
-                std::path::Path::new(&home).join(sub).to_string_lossy().into_owned()
-            } else {
-                std::path::Path::new(&cwd).join(target).to_string_lossy().into_owned()
-            };
-            if std::path::Path::new(&next).is_dir() {
-                let canon = std::fs::canonicalize(&next)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(next);
-                self.term_cwd = Some(canon.clone());
-                self.term_output.push_str(&format!("$ {cmd}
-{canon}
-"));
-            } else {
-                self.term_output.push_str(&format!("$ {cmd}
-cd: no such directory: {target}
-"));
-            }
-            return;
-        }
-        self.term_running = true;
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        self.rt.spawn(async move {
-            let res = tokio::process::Command::new("/bin/sh")
-                .arg("-lc")
-                .arg(&cmd)
-                .current_dir(&cwd)
-                .output()
-                .await;
-            let (output, exit_code) = match res {
-                Ok(o) => {
-                    let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    if !err.is_empty() {
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&err);
-                    }
-                    (combined, o.status.code().unwrap_or(-1))
+        if self.term_session.is_none() {
+            let cwd = self
+                .term_cwd
+                .clone()
+                .or_else(|| self.local_root())
+                .or_else(|| std::env::var("HOME").ok())
+                .unwrap_or_else(|| ".".to_string());
+            match spawn_term_session(&cwd, self.tx.clone(), self.waker.clone()) {
+                Ok(sess) => {
+                    self.term_session = Some(Arc::new(sess));
+                    self.term_output.clear();
                 }
-                Err(e) => (format!("error: {e}"), -1),
-            };
-            let _ = tx.send(UiEvent::TermOutput { cmd, output, exit_code });
-            if let Ok(g) = waker.lock() {
-                if let Some(w) = g.as_ref() {
-                    w();
+                Err(e) => {
+                    self.term_output.push_str(&format!("Cannot start shell: {e}\n"));
+                    return;
                 }
             }
-        });
+        }
+        if let Some(sess) = self.term_session.as_ref() {
+            let line = format!("{cmd}\n");
+            if let Ok(mut w) = sess.writer.lock() {
+                use std::io::Write;
+                let _ = w.write_all(line.as_bytes());
+                let _ = w.flush();
+            }
+        }
     }
 
     fn close_session(&mut self, idx: usize) {
@@ -685,6 +774,14 @@ cd: no such directory: {target}
                 }
             }
         });
+    }
+
+    fn close_term_session(&mut self) {
+        if let Some(sess) = self.term_session.take() {
+            if let Ok(mut c) = sess.child.lock() {
+                let _ = c.kill();
+            }
+        }
     }
 
     fn mount_local(&mut self) {
@@ -1008,6 +1105,17 @@ cd: no such directory: {target}
                         self.dispatch_prompt(next);
                     } else {
                         self.status = "Ready".to_string();
+                    }
+                }
+                UiEvent::TermChunk(chunk) => {
+                    self.term_output.push_str(&chunk);
+                    if self.term_output.len() > 80_000 {
+                        let cut = self.term_output.len() - 60_000;
+                        let cut = match self.term_output[cut..].find('\n') {
+                            Some(i) => cut + i + 1,
+                            None => cut,
+                        };
+                        self.term_output = self.term_output[cut..].to_string();
                     }
                 }
                 UiEvent::TermOutput { cmd, output, exit_code } => {
@@ -2603,6 +2711,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .on_press(|s: &mut State| {
                                 s.side_panel = None;
                                 s.panel_menu_open = false;
+                                s.close_term_session();
                             })
                             .child(icon(&ic::CLOSE, 12.0).color(muted)),
                     ),
@@ -2694,14 +2803,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .and_then(|n| n.to_str())
                     .unwrap_or(cwd_label);
                 let out_md = if s.term_output.is_empty() {
-                    format!("```sh\n# Ready in {short_cwd}\n```")
+                    format!("```sh\n# Shell in {short_cwd} — type a command below\n```")
                 } else {
                     format!("```sh\n{}\n```", s.term_output.trim_end())
                 };
                 let md = Markdown::new(out_md).key("panel-term-md").selectable(true).build(k);
                 let term_input = text_input(&s.term_input, LABEL_SM)
                     .key("panel-term-input")
-                    .placeholder(if s.term_running { "Running..." } else { "Run shell command..." }, muted)
+                    .placeholder("Shell command...", muted)
                     .color(fg)
                     .single_line()
                     .grow(1.0)
@@ -2783,11 +2892,47 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         };
 
+        // Responsive side region (OpenCode `width.rs`): the chat column keeps at least
+        // `SESSION_MIN_W` (400 pt) around its default 600 pt, the side region takes the rest,
+        // floor `SIDE_PANE_MIN_W` (320 pt), and the divider is draggable (width persisted).
+        let [win_w, _win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+        let sidebar_used = if s.sidebar_open { SIDEBAR_W } else { 0.0 };
+        let avail = (win_w - sidebar_used - 8.0 - 8.0).max(0.0);
+        let side_w = if avail < CHAT_MIN_W + SIDE_MIN_W {
+            (avail - CHAT_MIN_W).max(0.0).max(avail * (SIDE_MIN_W / (CHAT_MIN_W + SIDE_MIN_W)))
+        } else {
+            let base = if s.side_w > 0.0 {
+                s.side_w
+            } else {
+                avail - CHAT_DEFAULT_W
+            };
+            base.clamp(SIDE_MIN_W, (avail - CHAT_MIN_W).max(SIDE_MIN_W))
+        };
+        s.side_eff.set(side_w);
+        let handle = el()
+            .key("side-resize")
+            .w(8.0)
+            .h_full()
+            .cursor(Cursor::ResizeColumn)
+            .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    s.side_drag = Some(s.side_eff.get());
+                }
+                Phase::Move => {
+                    if let Some(start) = s.side_drag {
+                        s.side_w = start - d.dx;
+                    }
+                }
+                Phase::Up => {
+                    s.side_drag = None;
+                    s.persist();
+                }
+            });
+        body = body.child(handle);
         body = body.child(
             el().key("side-region")
-                .w(480.0)
+                .w(side_w)
                 .h_full()
-                .ml(8.0)
                 .radius(10.0)
                 .fill(bg)
                 .border(1.0, border)
