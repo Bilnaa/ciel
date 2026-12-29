@@ -3345,7 +3345,9 @@ fn workspace_picker_modal(
                 .on_press(|s: &mut State| {
                     s.picker_open = false;
                     s.new_ws_open = true;
-                    s.new_ws_input = TextEdit::new("");
+                    // T3 Code's add-project field starts on the home folder (`~/`), so the
+                    // browser lists the user's folders before anything is typed.
+                    set_path_field(&mut s.new_ws_input, "~/");
                     s.new_ws_error.clear();
                 })
                 .child(icon(&ic::FOLDER_ADD_LEFT, 14.0).color(muted))
@@ -3551,6 +3553,90 @@ fn new_workspace_modal(
                         .on_submit(|s: &mut State, _| s.create_workspace_from_path()),
                 ),
         );
+    // Folder browser, T3 Code's browse mode: the typed path lists its subdirectories, a click
+    // walks into one (the field follows) and `..` goes back up. Hidden folders appear only
+    // when the filter starts with a dot.
+    if let Some(browse) = dir_browse(&s.new_ws_input.text) {
+        let mut list = col().key("new-ws-browse").w_full().gap(1.0);
+        let caption = if browse.filter.is_empty() {
+            format!("Directories in {}", browse.dir_text)
+        } else {
+            format!(
+                "Directories in {} matching \"{}\"",
+                browse.dir_text, browse.filter
+            )
+        };
+        list = list.child(
+            row()
+                .w_full()
+                .h(22.0)
+                .px(8.0)
+                .center_y()
+                .child(text(caption).font(BADGE).color(muted)),
+        );
+        if let Some(parent) = browse.parent_text.clone() {
+            list = list.child(
+                el().key("new-ws-up")
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .on_press(move |s: &mut State| {
+                        set_path_field(&mut s.new_ws_input, &parent);
+                        s.new_ws_error.clear();
+                    })
+                    .child(icon(&ic::ARROW_LEFT, 13.0).color(muted))
+                    .child(text("..").font(LABEL).color(fg)),
+            );
+        }
+        if browse.entries.is_empty() {
+            list = list.child(
+                row()
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .center_y()
+                    .child(text("No subdirectories").font(LABEL_SM).color(muted)),
+            );
+        }
+        for (i, name) in browse.entries.iter().enumerate() {
+            let next = format!("{}{}/", browse.dir_text, name);
+            list = list.child(
+                el().key(format!("new-ws-dir-{i}"))
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .on_press(move |s: &mut State| {
+                        set_path_field(&mut s.new_ws_input, &next);
+                        s.new_ws_error.clear();
+                    })
+                    .child(icon(&ic::FOLDER, 14.0).color(muted))
+                    .child(text(name.clone()).font(LABEL).color(fg)),
+            );
+        }
+        body = body.child(
+            list.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .w_full()
+            .max_h(210.0)
+            .clip_soft(6.0)
+            .scroll_edge_fade(14.0),
+        );
+    }
     if !s.new_ws_error.is_empty() {
         body = body.child(
             text(s.new_ws_error.clone())
@@ -3646,6 +3732,14 @@ fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
         .child(icon(&ic::ARROW_UP, 15.0).color(ink))
 }
 
+/// Replace the path field's text with the caret at the end, editing the TextEdit in place so
+/// the runtime's focus on the field survives a click in the folder list.
+fn set_path_field(field: &mut TextEdit, text: &str) {
+    field.text = text.to_string();
+    let end = field.text.len();
+    field.set_caret(end);
+}
+
 /// Expand a leading `~` the way a shell would; everything else is taken as given.
 fn expand_home(raw: &str) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -3656,6 +3750,68 @@ fn expand_home(raw: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
+}
+
+/// T3 Code's folder browse rules (packages/client-runtime/src/state/projects.ts): a field
+/// value that is a path (`/`, `~/`, `./`, `../`) lists its subdirectories. The text up to the
+/// last separator is the directory shown, the rest filters the entries by substring.
+struct DirBrowse {
+    /// Directory shown, with its trailing separator (`~/dev/`).
+    dir_text: String,
+    /// Parent directory text, `None` at the home or the root.
+    parent_text: Option<String>,
+    /// Text typed after the last separator.
+    filter: String,
+    /// Subdirectories, sorted; hidden ones only when the filter starts with a dot.
+    entries: Vec<String>,
+}
+
+fn dir_browse(input: &str) -> Option<DirBrowse> {
+    let trimmed = input.trim();
+    let browsing = trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../");
+    if !browsing {
+        return None;
+    }
+    let (dir_text, filter) = if trimmed.ends_with('/') {
+        (trimmed.to_string(), String::new())
+    } else {
+        match trimmed.rfind('/') {
+            Some(i) => (trimmed[..=i].to_string(), trimmed[i + 1..].to_string()),
+            None => (trimmed.to_string(), String::new()),
+        }
+    };
+    let parent_text = if dir_text.starts_with("~/")
+        || dir_text.starts_with("./")
+        || dir_text.starts_with("../")
+    {
+        None
+    } else {
+        let body = dir_text.strip_suffix('/').unwrap_or(&dir_text);
+        body.rfind('/').map(|i| body[..=i].to_string())
+    };
+    let dir = expand_home(&dir_text);
+    let show_hidden = filter.starts_with('.');
+    let lower = filter.to_lowercase();
+    let mut entries: Vec<String> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| show_hidden || !n.starts_with('.'))
+                .filter(|n| lower.is_empty() || n.to_lowercase().contains(&lower))
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by_key(|a| a.to_lowercase());
+    Some(DirBrowse {
+        dir_text,
+        parent_text,
+        filter,
+        entries,
+    })
 }
 
 /// OpenCode width rules (features/panels/src/width.rs): the conversation is the reference
@@ -6563,10 +6719,8 @@ fn main() {
         ("newws", |s: &mut State| {
             s.dark_override = Some(true);
             s.new_ws_open = true;
-            s.new_ws_input = TextEdit::new("/Users/someone/dev/hermes-desk-not-there");
-            s.new_ws_error =
-                "Cannot open /Users/someone/dev/hermes-desk-not-there: No such file or directory"
-                    .to_string();
+            s.new_ws_input = TextEdit::new("~/");
+            s.new_ws_error.clear();
             s.status = "1 workspace".to_string();
         }),
         ("settings", |s: &mut State| {
@@ -6864,5 +7018,50 @@ mod settle_tests {
         assert_eq!(monday.hour(), 9);
         let tomorrow = Local.timestamp_opt(presets[3].1, 0).single().unwrap();
         assert_eq!(tomorrow.hour(), 9);
+    }
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    #[test]
+    fn browse_lists_subdirectories_and_filters() {
+        let base = std::env::temp_dir().join(format!("hd-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha")).unwrap();
+        std::fs::create_dir_all(base.join("beta")).unwrap();
+        std::fs::create_dir_all(base.join(".hidden")).unwrap();
+        std::fs::write(base.join("not-a-dir.txt"), "x").unwrap();
+        let root = format!("{}/", base.display());
+
+        let browse = dir_browse(&root).unwrap();
+        assert_eq!(browse.dir_text, root);
+        assert_eq!(browse.filter, "");
+        assert_eq!(
+            browse.entries,
+            vec!["Alpha".to_string(), "beta".to_string()]
+        );
+
+        // A trailing segment filters by substring and keeps the parent link.
+        let filtered = dir_browse(&format!("{}al", root)).unwrap();
+        assert_eq!(filtered.dir_text, root);
+        assert_eq!(filtered.filter, "al");
+        assert_eq!(filtered.entries, vec!["Alpha".to_string()]);
+        assert_eq!(
+            filtered.parent_text.as_deref(),
+            base.parent()
+                .map(|p| format!("{}/", p.display()))
+                .as_deref()
+        );
+
+        // Hidden folders only show when the filter starts with a dot.
+        let hidden = dir_browse(&format!("{}.", root)).unwrap();
+        assert_eq!(hidden.entries, vec![".hidden".to_string()]);
+
+        // The home folder has no parent link, plain text is not a path.
+        assert!(dir_browse("~/").unwrap().parent_text.is_none());
+        assert!(dir_browse("dev").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
