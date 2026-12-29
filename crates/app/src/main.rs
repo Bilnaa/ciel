@@ -1217,6 +1217,15 @@ impl State {
         st.sync_titles();
         st.wake_due_snoozes(now_ts());
         st.auto_settle_sessions(now_ts());
+        // Workspace logos are read from disk before the hub answers, so a restart shows the
+        // project's logo in the sidebar, the tabs and the session header straight away.
+        for ws in &st.workspaces {
+            if !st.project_icons.contains_key(&ws.root) {
+                if let Some(px) = load_project_pixels(&ws.root) {
+                    st.project_icons.insert(ws.root.clone(), Some(px));
+                }
+            }
+        }
         st.remount_saved(&saved_workspaces);
         st
     }
@@ -1353,6 +1362,7 @@ impl State {
         let active = self.active_session;
         let streaming = self.streaming;
         let mut prev = Vec::new();
+        let mut single = String::new();
         for &idx in idxs {
             let Some(sess) = self.sessions.get_mut(idx) else {
                 continue;
@@ -1360,11 +1370,17 @@ impl State {
             if sess.settled_at.is_some() || (streaming && idx == active) {
                 continue;
             }
+            single = sess.title.clone();
             prev.push((sess.key.clone(), sess.settled_at, sess.snoozed_until));
             sess.settled_at = Some(now);
             sess.snoozed_until = None;
         }
-        self.offer_undo("Settled", prev);
+        let label = if prev.len() == 1 {
+            format!("Settled \u{201c}{single}\u{201d}")
+        } else {
+            "Settled".to_string()
+        };
+        self.offer_undo(&label, prev);
         self.persist();
     }
 
@@ -1400,6 +1416,7 @@ impl State {
         let active = self.active_session;
         let streaming = self.streaming;
         let mut prev = Vec::new();
+        let mut single = String::new();
         for &idx in idxs {
             let Some(sess) = self.sessions.get_mut(idx) else {
                 continue;
@@ -1407,10 +1424,16 @@ impl State {
             if sess.settled_at.is_some() || (streaming && idx == active) {
                 continue;
             }
+            single = sess.title.clone();
             prev.push((sess.key.clone(), sess.settled_at, sess.snoozed_until));
             sess.snoozed_until = Some(until);
         }
-        self.offer_undo("Snoozed", prev);
+        let label = if prev.len() == 1 {
+            format!("Snoozed \u{201c}{single}\u{201d}")
+        } else {
+            "Snoozed".to_string()
+        };
+        self.offer_undo(&label, prev);
         self.persist();
     }
 
@@ -3418,13 +3441,14 @@ fn workspace_picker_modal(
         .child(search_bar)
         .child(rule(0.5, border))
         .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(list.scroll(ScrollSpec {
+            col().w_full().grow(1.0).min_h(0.0).child(
+                list.scroll(ScrollSpec {
                     stick_bottom: false,
-                })),
+                })
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0),
+            ),
         )
         .child(rule(0.5, border))
         .child(footer);
@@ -3833,26 +3857,50 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     for ws in &s.workspaces {
         let id = ws.id.clone();
         let selected = s.active_workspace.as_deref() == Some(ws.id.as_str());
-        let item = action_row(
-            &format!("ws-{}", ws.id),
-            &ic::FOLDER,
-            &ws.name,
-            selected,
-            fg,
-            muted,
-            hover_bg,
-            pressed_bg,
-        )
-        .on_press({
-            let id = id.clone();
-            move |s: &mut State| {
-                s.active_workspace = Some(id.clone());
-                s.tab = Tab::Chat;
-            }
-        })
-        .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
-            s.context_menu = Some((p.x, p.y, ContextMenuTarget::Workspace(id.clone())));
-        });
+        // The project's own logo when the workspace has one, its monogram otherwise (same
+        // badge as the session rows, the picker and the session header).
+        let ws_px = s.project_icons.get(&ws.root).and_then(|o| o.as_ref());
+        let item = row()
+            .key(format!("ws-{}", ws.id))
+            .role("button")
+            .cursor(Cursor::Pointer)
+            .label(&ws.name)
+            .h(28.0)
+            .w_full()
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if selected {
+                pressed_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if selected {
+                Color::TRANSPARENT
+            } else {
+                hover_bg
+            })
+            .on_press({
+                let id = id.clone();
+                move |s: &mut State| {
+                    s.active_workspace = Some(id.clone());
+                    s.tab = Tab::Chat;
+                }
+            })
+            .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+                s.context_menu = Some((p.x, p.y, ContextMenuTarget::Workspace(id.clone())));
+            })
+            .child(workspace_badge(&ws.name, ws_px, dark))
+            .child(
+                text(ws.name.clone())
+                    .font(LABEL)
+                    .color(if selected { fg } else { muted })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
         ws_list = ws_list.child(item);
     }
     if s.workspaces.is_empty() {
@@ -4453,7 +4501,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .fill(surface_raised)
                             .child(shimmer_text(
                                 &format!("{key}-sh"),
-                                "Chargement de la pièce jointe",
+                                "Loading attachment",
                                 LABEL_SM,
                                 muted,
                                 fg,
@@ -5007,20 +5055,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .hover(hover_bg)
                 .on_press(|s: &mut State| s.tab = Tab::Chat)
                 .child(icon(&ic::ARROW_LEFT, 16.0).color(muted))
-                .child(text("Retour à l'application").font(LABEL).color(muted));
+                .child(text("Back to app").font(LABEL).color(muted));
 
             let (section_title, page_section) = match s.settings_page {
                 SettingsPage::Appearance => (
-                    "Apparence",
-                    settings_section("Apparence", fg, appearance_card),
+                    "Appearance",
+                    settings_section("Appearance", fg, appearance_card),
                 ),
                 SettingsPage::Connection => {
-                    ("Connexion", settings_section("Connexion", fg, conn_card))
+                    ("Connection", settings_section("Connection", fg, conn_card))
                 }
-                SettingsPage::Workspace => (
-                    "Espace de travail",
-                    settings_section("Espace de travail", fg, ws_card),
-                ),
+                SettingsPage::Workspace => {
+                    ("Workspace", settings_section("Workspace", fg, ws_card))
+                }
             };
 
             // `pages/mod.rs`: header band, then the body 32 pt under it, 80 pt of room at the end.
@@ -5038,9 +5085,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(4.0)
                         .pt(if compact { 12.0 } else { 48.0 })
                         .pb(24.0)
-                        .child(text("Préférences").font(PAGE_TITLE).color(fg))
+                        .child(text("Settings").font(PAGE_TITLE).color(fg))
                         .child(
-                            text("Gérez les paramètres et préférences de l'application.")
+                            text("Manage your settings and preferences.")
                                 .font(PAGE_DESC)
                                 .color(muted)
                                 .wrap(),
@@ -5125,7 +5172,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 nav_item(
                                     "settings-nav-appearance",
                                     &ic::APPEARANCE,
-                                    "Apparence",
+                                    "Appearance",
                                     SettingsPage::Appearance,
                                 ),
                             ))
@@ -5137,13 +5184,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .child(nav_item(
                                         "settings-nav-connection",
                                         &ic::SERVER,
-                                        "Connexion",
+                                        "Connection",
                                         SettingsPage::Connection,
                                     ))
                                     .child(nav_item(
                                         "settings-nav-workspace",
                                         &ic::FOLDER,
-                                        "Espace de travail",
+                                        "Workspace",
                                         SettingsPage::Workspace,
                                     )),
                             ),
