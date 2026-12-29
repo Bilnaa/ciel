@@ -223,7 +223,11 @@ fn term_grid_safe_monospaced(ch: Option<char>) -> bool {
 /// One terminal row to one `Rune::GridRow`, ported from OpenCode
 /// `features/terminal-surface/src/grid/rows.rs` (`grid_row`); vector art (strikethrough, curly
 /// underlines) is left out, spans, fills, pinned cells and bold/italic/underline kept.
-fn term_grid_row(row: &hermes_desk_terminal::TerminalRow, m: &TermMetrics) -> GridRow {
+fn term_grid_row(
+    row: &hermes_desk_terminal::TerminalRow,
+    m: &TermMetrics,
+    sel_color: Color,
+) -> GridRow {
     use hermes_desk_terminal::{CellFlags, RenderedCell, UnderlineKind};
     let text_end = row
         .cells
@@ -309,6 +313,22 @@ fn term_grid_row(row: &hermes_desk_terminal::TerminalRow, m: &TermMetrics) -> Gr
             out = out.fill(span.start_col, span.end_col, term_color(bg));
         }
     }
+    // Selection: OpenCode washes the selected cells with `selection_alpha` over the row.
+    let mut sel_start: Option<u16> = None;
+    for (idx, cell) in row.cells.iter().enumerate() {
+        let col = idx as u16;
+        match (cell.selected, sel_start) {
+            (true, None) => sel_start = Some(col),
+            (false, Some(start)) => {
+                out = out.fill(start, col, sel_color);
+                sel_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = sel_start {
+        out = out.fill(start, row.cells.len() as u16, sel_color);
+    }
     for (col, width, txt, style, fg) in pinned {
         out = out.cell(col, width, txt, style, fg);
     }
@@ -319,6 +339,12 @@ fn term_grid_row(row: &hermes_desk_terminal::TerminalRow, m: &TermMetrics) -> Gr
 /// layout OpenCode's terminal pane paints, minus scrollback beyond the viewport.
 fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot) -> El {
     let m = term_metrics();
+    let sel_color = Color::srgb_u8(
+        snap.cursor_color.r.min(255),
+        snap.cursor_color.g.min(255),
+        snap.cursor_color.b.min(255),
+    )
+    .alpha(snap.selection_alpha.clamp(0.0, 1.0) * 0.55);
     let mut last = 0usize;
     for (i, row) in snap.screen_rows.iter().enumerate() {
         if !row.trimmed_text().trim().is_empty() {
@@ -327,9 +353,61 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot) -> El {
     }
     let rows: Vec<Rc<GridRow>> = snap.screen_rows[..last]
         .iter()
-        .map(|row| Rc::new(term_grid_row(row, &m)))
+        .map(|row| Rc::new(term_grid_row(row, &m, sel_color)))
         .collect();
-    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows).w_full();
+    let cell_w = m.cell_w;
+    let cell_h = m.cell_h;
+    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows).w_full().on_drag(
+        move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            let Some(sess) = s.term_session.clone() else { return };
+            let Some(dims) = s.term_screen.as_ref().map(|sc| (sc.cols, sc.rows)) else { return };
+            let (cols, rows) = dims;
+            let point = |x: f32, y: f32| {
+                hermes_desk_terminal::GridPoint::Viewport {
+                    col: ((x / cell_w).floor().max(0.0) as u16).min(cols.saturating_sub(1)),
+                    row: ((y / cell_h).floor().max(0.0) as u16).min(rows.saturating_sub(1)),
+                }
+            };
+            let Ok(mut core) = sess.vt.lock() else { return };
+            match d.phase {
+                Phase::Down => {
+                    let p = point(d.x, d.y);
+                    s.term_sel_anchor = Some(p);
+                    match d.clicks {
+                        2 => core.select(hermes_desk_terminal::SelectionOp::Word(p)),
+                        3 => core.select(hermes_desk_terminal::SelectionOp::Line(p)),
+                        _ => core.select(hermes_desk_terminal::SelectionOp::Range {
+                            start: p,
+                            end: p,
+                            rectangular: false,
+                        }),
+                    }
+                }
+                Phase::Move => {
+                    let p = point(d.x, d.y);
+                    if d.clicks == 1 {
+                        if let Some(anchor) = s.term_sel_anchor {
+                            core.select(hermes_desk_terminal::SelectionOp::Range {
+                                start: anchor,
+                                end: p,
+                                rectangular: false,
+                            });
+                        }
+                    } else {
+                        core.select(hermes_desk_terminal::SelectionOp::Extend(p));
+                    }
+                }
+                Phase::Up => {
+                    if let Some(text) = core.selected_text() {
+                        if !text.is_empty() {
+                            tx.copy(text);
+                        }
+                    }
+                }
+            }
+            s.term_screen = Some(core.snapshot());
+        },
+    );
     let cursor_row = snap.cursor.row as usize;
     if snap.cursor.visible && snap.cursor.in_viewport && cursor_row < last {
         g = g
@@ -460,6 +538,7 @@ struct State {
     term_input: TextEdit,
     term_output: String,
     term_screen: Option<Arc<hermes_desk_terminal::TerminalSnapshot>>,
+    term_sel_anchor: Option<hermes_desk_terminal::GridPoint>,
     term_running: bool,
     term_cwd: Option<String>,
     term_session: Option<Arc<TermSession>>,
@@ -554,6 +633,7 @@ impl State {
             term_input: TextEdit::new(""),
             term_output: String::new(),
             term_screen: None,
+            term_sel_anchor: None,
             term_running: false,
             term_cwd: None,
             term_session: None,
