@@ -919,6 +919,25 @@ fn workspace_picker_modal(
         )
 }
 
+/// Open an external URL in the system default browser (http/https/mailto only).
+fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:"))
+    {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .spawn();
+}
+
 /// OpenCode `widgets::submit_button`: 28x28 rounded-md contrast button inside the composer.
 fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
     let a = if live { 1.0 } else { 0.38 };
@@ -1156,6 +1175,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .key(format!("md-{}-{}", sess.key, m.id))
                         .streaming(is_streaming)
                         .selectable(true)
+                        .on_link(|_s: &mut State, url: &str| open_external_url(url))
                         .build(k);
                     let block = col()
                         .key(format!("msg-{}-{}", sess.key, m.id))
