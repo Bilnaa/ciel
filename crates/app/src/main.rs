@@ -61,6 +61,12 @@ struct Message {
     tools: Vec<ToolStep>,
     #[serde(default)]
     reasoning: String,
+    #[serde(default)]
+    duration_s: f64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    input_tokens: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -86,7 +92,11 @@ enum UiEvent {
     ToolStart { call_id: Option<String>, tool: String, preview: String },
     ToolComplete { call_id: Option<String>, tool: String, duration: f64, error: bool, preview: String },
     Reasoning(String),
-    ChatDone(Option<String>),
+    ChatDone {
+        session_id: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+    },
     ChatError(String),
 }
 
@@ -110,6 +120,8 @@ struct State {
     prompt_queue: VecDeque<String>,
     streaming: bool,
     stream_abort: Option<tokio::task::AbortHandle>,
+    stream_started: Option<std::time::Instant>,
+    collapsed_tools: std::collections::HashSet<String>,
     status: String,
     rx: Receiver<UiEvent>,
     tx: Sender<UiEvent>,
@@ -178,6 +190,8 @@ impl State {
             prompt_queue: VecDeque::new(),
             streaming: false,
             stream_abort: None,
+            stream_started: None,
+            collapsed_tools: std::collections::HashSet::new(),
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
             } else {
@@ -458,6 +472,9 @@ impl State {
                 content: prompt.clone(),
                 tools: Vec::new(),
                 reasoning: String::new(),
+                duration_s: 0.0,
+                output_tokens: 0,
+                input_tokens: 0,
             });
             sess.messages.push(Message {
                 id: next_id + 1,
@@ -465,10 +482,14 @@ impl State {
                 content: String::new(),
                 tools: Vec::new(),
                 reasoning: String::new(),
+                duration_s: 0.0,
+                output_tokens: 0,
+                input_tokens: 0,
             });
             (sess.key.clone(), sess.session_id.clone())
         };
         self.streaming = true;
+        self.stream_started = Some(std::time::Instant::now());
         self.status = "Thinking".to_string();
         self.persist();
 
@@ -482,6 +503,8 @@ impl State {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let handle = self.rt.spawn(async move {
+            let mut done_in = 0u64;
+            let mut done_out = 0u64;
             let res = client
                 .chat_stream(&req, |ev| match ev {
                     ChatEvent::Delta { content } => {
@@ -519,12 +542,19 @@ impl State {
                     ChatEvent::Error { error } => {
                         let _ = tx.send(UiEvent::ChatError(error));
                     }
-                    ChatEvent::Done { .. } => {}
+                    ChatEvent::Done { input_tokens, output_tokens, .. } => {
+                        done_in = input_tokens;
+                        done_out = output_tokens;
+                    }
                 })
                 .await;
             match res {
                 Ok(sid) => {
-                    let _ = tx.send(UiEvent::ChatDone(sid));
+                    let _ = tx.send(UiEvent::ChatDone {
+                        session_id: sid,
+                        input_tokens: done_in,
+                        output_tokens: done_out,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(UiEvent::ChatError(e.to_string()));
@@ -624,9 +654,20 @@ impl State {
                     }
                     self.status = "Thinking".to_string();
                 }
-                UiEvent::ChatDone(sid) => {
+                UiEvent::ChatDone { session_id: sid, input_tokens, output_tokens } => {
+                    let elapsed = self
+                        .stream_started
+                        .take()
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    let sess = self.current_session_mut();
                     if sid.is_some() {
-                        self.current_session_mut().session_id = sid;
+                        sess.session_id = sid;
+                    }
+                    if let Some(last) = sess.messages.last_mut() {
+                        last.duration_s = elapsed;
+                        last.input_tokens = input_tokens;
+                        last.output_tokens = output_tokens;
                     }
                     self.streaming = false;
                     self.persist();
@@ -732,30 +773,24 @@ fn tool_verb(tool: &str, running: bool) -> String {
     }
 }
 
-/// OpenCode-style compact tool activity row (session-view/src/tools + activity/event_row.rs).
-fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color, border: Color, surface: Color) -> El {
+/// OpenCode-style inline tool activity row (session-view/src/tools + activity/event_row.rs):
+/// verb in fg (or shimmer while running) + preview in muted + optional duration, no heavy card box.
+fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color) -> El {
     let verb = tool_verb(&step.tool, step.running);
     let mut r = row()
         .key(key)
         .w_full()
-        .px(10.0)
-        .py(5.0)
+        .py(2.0)
         .gap(8.0)
-        .radius(6.0)
-        .center_y()
-        .fill(surface)
-        .border(1.0, border);
+        .center_y();
     if step.running {
         r = r.child(shimmer_text(&format!("{key}-shimmer"), &verb, LABEL_SM, muted, fg));
     } else {
-        let mark = if step.error { "!" } else { "✓" };
-        let mark_color = if step.error { Color::srgb_u8(224, 92, 92) } else { muted };
-        r = r
-            .child(text(mark).font(LABEL_SM).color(mark_color))
-            .child(text(verb).font(LABEL_SM).color(fg));
+        let verb_color = if step.error { Color::srgb_u8(224, 92, 92) } else { fg };
+        r = r.child(text(verb).font(LABEL_SM).color(verb_color));
     }
     if !step.preview.is_empty() {
-        let short: String = step.preview.replace('\n', " ").chars().take(88).collect();
+        let short: String = step.preview.replace('\n', " ").chars().take(96).collect();
         r = r.child(
             text(short)
                 .font(LABEL_SM)
@@ -771,6 +806,14 @@ fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color, border:
         r = r.child(text(format!("{:.1}s", step.duration)).font(LABEL_SM).color(muted));
     }
     r
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        format!("{n}")
+    }
 }
 
 /// OpenCode `sidebar::action_row`: 28pt row, `px(8.0)`, `gap(8.0)`, `radius(6.0)`, icon + label.
@@ -1221,6 +1264,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_press(|s: &mut State| s.sidebar_open = !s.sidebar_open)
         .child(icon(&ic::SIDEBAR, 16.0).color(muted));
 
+    let search_btn = el()
+        .key("titlebar-search")
+        .role("button")
+        .size(26.0, 26.0)
+        .radius(6.0)
+        .center()
+        .hover(hover_bg)
+        .press(pressed_bg)
+        .on_press(|s: &mut State| s.open_picker())
+        .child(icon(&ic::MAGNIFYING_GLASS, 14.0).color(muted));
+
     let new_btn = el()
         .key("titlebar-new")
         .role("button")
@@ -1237,30 +1291,44 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .map(|w| w.name.as_str())
         .or(s.active_workspace.as_deref())
         .unwrap_or("No workspace");
-    let mut title_ws_btn = row()
-        .key("titlebar-ws-picker")
-        .role("button")
-        .h(24.0)
-        .px(6.0)
-        .gap(6.0)
-        .center_y()
-        .radius(6.0)
-        .hover(hover_bg)
-        .press(pressed_bg)
-        .on_press(|s: &mut State| s.open_picker());
-    if let Some(ws) = s.active_workspace_info() {
-        title_ws_btn = title_ws_btn.child(workspace_badge(&ws.name, dark));
-    }
-    title_ws_btn = title_ws_btn
-        .child(text(active_ws_name).font(LABEL).color(fg))
-        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted));
 
-    let title_center = row()
-        .gap(6.0)
-        .center_y()
-        .child(title_ws_btn)
-        .child(text("/").font(LABEL_SM).color(muted))
-        .child(text(s.current_session().title.clone()).font(LABEL_SM).color(muted));
+    // OpenCode titlebar tab strip: [project badge] Session Title pills + '+' button
+    let mut tab_strip = row().key("titlebar-tabs").gap(4.0).center_y();
+    for (idx, sess) in s.sessions.iter().take(6).enumerate() {
+        let is_active = idx == s.active_session && s.tab == Tab::Chat;
+        let ws_label = sess
+            .workspace_id
+            .as_deref()
+            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid).map(|w| w.name.as_str()))
+            .or(sess.workspace_id.as_deref())
+            .unwrap_or("HD");
+        let short_title: String = sess.title.chars().take(24).collect();
+        let mut tab_el = row()
+            .key(format!("tab-{idx}"))
+            .role("button")
+            .h(26.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .hover(hover_bg)
+            .press(pressed_bg)
+            .on_press(move |s: &mut State| {
+                s.active_session = idx;
+                s.tab = Tab::Chat;
+                if let Some(wid) = s.sessions[idx].workspace_id.clone() {
+                    s.active_workspace = Some(wid);
+                }
+                s.persist();
+            })
+            .child(workspace_badge(ws_label, dark))
+            .child(text(short_title).font(LABEL_SM).color(if is_active { fg } else { muted }));
+        if is_active {
+            tab_el = tab_el.fill(surface_raised).border(1.0, border);
+        }
+        tab_strip = tab_strip.child(tab_el);
+    }
+    tab_strip = tab_strip.child(new_btn);
 
     let titlebar = WindowTitlebar::from_insets(insets)
         .key("titlebar")
@@ -1269,8 +1337,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .leading_padding(if cfg!(target_os = "macos") { 10.0 } else { 12.0 })
         .fill(bg_deep)
         .leading(sidebar_btn)
-        .leading(new_btn)
-        .center(title_center)
+        .leading(search_btn)
+        .leading(tab_strip)
         .build(k);
 
     // Sidebar (OpenCode 240pt vertical sidebar, clean inset padding, no theme button clutter)
@@ -1405,7 +1473,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .radius(10.0)
                                 .fill(surface_raised)
                                 .border(1.0, border)
-                                .child(text(m.content.clone()).font(BODY).color(fg)),
+                                .child(
+                                    text(m.content.clone())
+                                        .font(BODY)
+                                        .color(fg)
+                                        .shrink()
+                                        .min_w(0.0),
+                                ),
                         );
                     msg_list = msg_list.child(bubble);
                 } else {
@@ -1413,33 +1487,65 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     let mut block = col()
                         .key(format!("msg-{}-{}", sess.key, m.id))
                         .w_full()
-                        .gap(6.0)
+                        .gap(8.0)
                         .px(4.0);
-                    if !m.reasoning.is_empty() {
-                        let summary: String = m.reasoning.replace('\n', " ").chars().take(110).collect();
-                        block = block.child(
-                            row()
-                                .key(format!("reason-{}-{}", sess.key, m.id))
+                    if !m.tools.is_empty() || !m.reasoning.is_empty() {
+                        let group_key = format!("tg-{}-{}", sess.key, m.id);
+                        let collapsed = s.collapsed_tools.contains(&group_key);
+                        let tool_count = m.tools.len();
+                        let summary_label = if tool_count > 0 {
+                            format!(
+                                "Executed {} tool{}",
+                                tool_count,
+                                if tool_count == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            "Thought".to_string()
+                        };
+                        let gk = group_key.clone();
+                        let header = row()
+                            .key(format!("{group_key}-hdr"))
+                            .role("button")
+                            .gap(6.0)
+                            .py(2.0)
+                            .center_y()
+                            .on_press(move |s: &mut State| {
+                                if !s.collapsed_tools.remove(&gk) {
+                                    s.collapsed_tools.insert(gk.clone());
+                                }
+                            })
+                            .child(text(summary_label).font(LABEL_SM).color(muted))
+                            .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
+                        block = block.child(header);
+                        if !collapsed {
+                            let mut inner = col().w_full().gap(4.0).pl(12.0);
+                            if !m.reasoning.is_empty() {
+                                let summary: String = m.reasoning.replace('\n', " ").chars().take(110).collect();
+                                inner = inner.child(
+                                    row()
+                                        .key(format!("reason-{}-{}", sess.key, m.id))
+                                        .w_full()
+                                        .gap(6.0)
+                                        .center_y()
+                                        .child(text("Thought").font(LABEL_SM).color(muted))
+                                        .child(text(summary).font(LABEL_SM).color(muted.alpha(0.75)).grow(1.0).shrink().min_w(0.0)),
+                                );
+                            }
+                            for (ti, step) in m.tools.iter().enumerate() {
+                                inner = inner.child(render_tool_step(
+                                    &format!("tool-{}-{}-{}", sess.key, m.id, ti),
+                                    step,
+                                    fg,
+                                    muted,
+                                ));
+                            }
+                            let rail = row()
+                                .key(format!("{group_key}-rail"))
                                 .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .child(text("Thought").font(LABEL_SM).color(muted))
-                                .child(text(summary).font(LABEL_SM).color(muted.alpha(0.75)).grow(1.0).shrink().min_w(0.0)),
-                        );
-                    }
-                    if !m.tools.is_empty() {
-                        let mut tools_col = col().w_full().gap(4.0);
-                        for (ti, step) in m.tools.iter().enumerate() {
-                            tools_col = tools_col.child(render_tool_step(
-                                &format!("tool-{}-{}-{}", sess.key, m.id, ti),
-                                step,
-                                fg,
-                                muted,
-                                border,
-                                surface_raised,
-                            ));
+                                .child(el().w(1.0).h_full().fill(border))
+                                .child(inner.grow(1.0).shrink().min_w(0.0));
+                            block = block.child(rail);
                         }
-                        block = block.child(tools_col);
                     }
                     if !m.content.is_empty() {
                         let md = Markdown::new(m.content.clone())
@@ -1449,6 +1555,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .on_link(|_s: &mut State, url: &str| open_external_url(url))
                             .build(k);
                         block = block.child(md);
+                    }
+                    if !is_streaming && m.duration_s > 0.0 {
+                        let out_tok = if m.output_tokens > 0 {
+                            m.output_tokens
+                        } else {
+                            (m.content.len() as u64 / 4).max(1)
+                        };
+                        let tps = (out_tok as f64 / m.duration_s.max(0.05)).round() as u64;
+                        let meta = if m.input_tokens > 0 {
+                            format!(
+                                "{:.1}s · {} tok/s · {} in / {} out",
+                                m.duration_s,
+                                tps,
+                                format_tokens(m.input_tokens),
+                                format_tokens(out_tok),
+                            )
+                        } else {
+                            format!("{:.1}s · ~{} tok/s", m.duration_s, tps)
+                        };
+                        block = block.child(
+                            row()
+                                .key(format!("meta-{}-{}", sess.key, m.id))
+                                .w_full()
+                                .pt(2.0)
+                                .child(text(meta).font(LABEL_SM).color(muted.alpha(0.75))),
+                        );
                     }
                     msg_list = msg_list.child(block);
                 }
@@ -1881,6 +2013,9 @@ fn main() {
                         content: "Run the test suite on macOS and summarize.".to_string(),
                         tools: Vec::new(),
                         reasoning: String::new(),
+                        duration_s: 0.0,
+                        output_tokens: 0,
+                        input_tokens: 0,
                     },
                     Message {
                         id: 1,
@@ -1888,6 +2023,9 @@ fn main() {
                         content: "### Test Suite Passed\n\nAll unit tests passed on **macOS arm64**:\n\n```sh\n./gradlew :shared:testDebugUnitTest\n# BUILD SUCCESSFUL in 4s\n```".to_string(),
                         tools: Vec::new(),
                         reasoning: String::new(),
+                        duration_s: 2.4,
+                        output_tokens: 118,
+                        input_tokens: 4200,
                     },
                 ],
             }];

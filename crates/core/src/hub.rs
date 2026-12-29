@@ -325,7 +325,7 @@ async fn chat_endpoint(
             tokio::spawn(async move {
                 let delta = ChatEvent::Delta { content: reply_clone.clone() };
                 let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&delta).unwrap()))).await;
-                let done = ChatEvent::Done { session_id: Some(sid_clone), reply: reply_clone };
+                let done = ChatEvent::Done { session_id: Some(sid_clone), reply: reply_clone, input_tokens: 0, output_tokens: 0 };
                 let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&done).unwrap()))).await;
             });
             return Sse::new(ReceiverStream::new(rx))
@@ -475,6 +475,8 @@ async fn chat_endpoint(
                 return;
             }
             let mut full_reply = String::new();
+            let mut input_tokens: u64 = 0;
+            let mut output_tokens: u64 = 0;
             let mut buf = String::new();
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
@@ -526,6 +528,10 @@ async fn chat_endpoint(
                                     full_reply.push_str(out);
                                 }
                             }
+                            if let Some(u) = v.get("usage") {
+                                input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+                                output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+                            }
                             None
                         }
                         _ => None,
@@ -535,7 +541,7 @@ async fn chat_endpoint(
                     }
                 }
             }
-            let done = ChatEvent::Done { session_id: new_sid, reply: full_reply };
+            let done = ChatEvent::Done { session_id: new_sid, reply: full_reply, input_tokens, output_tokens };
             let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&done).unwrap()))).await;
         });
         Sse::new(ReceiverStream::new(rx))

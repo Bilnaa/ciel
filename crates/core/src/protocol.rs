@@ -98,7 +98,14 @@ pub enum ChatEvent {
         preview: String,
     },
     Reasoning { text: String },
-    Done { session_id: Option<String>, reply: String },
+    Done {
+        session_id: Option<String>,
+        reply: String,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+    },
     Error { error: String },
 }
 
