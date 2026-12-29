@@ -1882,26 +1882,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .or(s.active_workspace.as_deref())
         .unwrap_or("No workspace");
 
-    // Hero heading fit (OpenCode narrows/elides the workspace name instead of overflowing the
-    // column): 24 pt hero text, ~12.6 pt per glyph, minus the fixed "What should we build in … ?"
-    let hero_win_w = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0])[0];
-    let hero_narrow = hero_win_w < NARROW_BREAKPOINT;
-    let hero_total = hero_win_w - if hero_narrow { 0.0 } else { SIDEBAR_W } - 16.0;
-    let hero_col_w = if !hero_narrow && s.side_panel.is_some() {
-        let stored = if s.chat_w > 100.0 { s.chat_w } else { CHAT_DEFAULT_W };
-        stored.min(hero_total).max(240.0)
-    } else {
-        hero_total
-    };
-    let hero_name_budget = ((hero_col_w - 48.0 - 330.0) / 12.6).floor().max(6.0) as usize;
-    let hero_ws_name: String = if active_ws_name.chars().count() > hero_name_budget {
-        let mut cut: String = active_ws_name.chars().take(hero_name_budget.saturating_sub(1)).collect();
-        cut.push('…');
-        cut
-    } else {
-        active_ws_name.to_string()
-    };
-
     // OpenCode titlebar tab strip: [project badge] Session Title pills + '+' button
     let mut tab_strip = row().key("hd-session-tabs").gap(4.0).center_y();
     for (idx, sess) in s.sessions.iter().take(6).enumerate() {
@@ -2334,9 +2314,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 );
             }
             if sess.messages.is_empty() {
+                // OpenCode truncation (`opencode-pickers/src/drawer.rs`, `dialog.rs`):
+                // `.truncate().shrink().min_w(0.0)` on the text, inside a `w_full().justify_center()`
+                // row — the layout engine elides the workspace name when the column is too narrow.
                 let hero_ws_btn = col()
                     .key("hero-ws-picker")
                     .role("button")
+                    .shrink()
+                    .min_w(0.0)
                     .px(6.0)
                     .py(2.0)
                     .radius(6.0)
@@ -2346,8 +2331,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         row()
                             .gap(6.0)
                             .center_y()
-                            .child(text(&hero_ws_name).font(HERO).color(fg))
-                            .child(icon(&ic::CHEVRON_DOWN, 15.0).color(muted)),
+                            .shrink()
+                            .min_w(0.0)
+                            .child(
+                                text(active_ws_name)
+                                    .font(HERO)
+                                    .color(fg)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                            )
+                            .child(icon(&ic::CHEVRON_DOWN, 15.0).color(muted).shrink()),
                     )
                     .child(rule(1.5, fg.alpha(0.45)));
                 msg_list = msg_list.child(
@@ -2359,11 +2353,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             row()
                                 .key("hero-title")
+                                .w_full()
+                                .min_w(0.0)
+                                .justify_center()
                                 .gap(6.0)
                                 .center_y()
-                                .child(text("What should we build in").font(HERO).color(fg))
+                                .child(text("What should we build in").font(HERO).color(fg).shrink())
                                 .child(hero_ws_btn)
-                                .child(text("?").font(HERO).color(fg)),
+                                .child(text("?").font(HERO).color(fg).shrink()),
                         )
                         .child(
                             row()
