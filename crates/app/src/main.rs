@@ -5000,8 +5000,8 @@ fn main() {
         ("newws", |s: &mut State| {
             s.dark_override = Some(true);
             s.new_ws_open = true;
-            s.new_ws_input = TextEdit::new("/Users/nabil/dev/hermes-desk-not-there");
-            s.new_ws_error = "Cannot open /Users/nabil/dev/hermes-desk-not-there: No such file or directory".to_string();
+            s.new_ws_input = TextEdit::new("/Users/someone/dev/hermes-desk-not-there");
+            s.new_ws_error = "Cannot open /Users/someone/dev/hermes-desk-not-there: No such file or directory".to_string();
             s.status = "1 workspace".to_string();
         }),
         ("settings", |s: &mut State| {
@@ -5030,7 +5030,7 @@ fn main() {
                     name: "sada".to_string(),
                     host: "WSL".to_string(),
                     os: "linux".to_string(),
-                    root: "/home/nabil/dev/sada".to_string(),
+                    root: "/home/someone/dev/project".to_string(),
                     read_only: false,
                     no_exec: false,
                     last_seen: 0.0,
