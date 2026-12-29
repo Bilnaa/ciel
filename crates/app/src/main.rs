@@ -87,6 +87,7 @@ struct State {
     active_session: usize,
     prompt_queue: VecDeque<String>,
     streaming: bool,
+    stream_abort: Option<tokio::task::AbortHandle>,
     status: String,
     rx: Receiver<UiEvent>,
     tx: Sender<UiEvent>,
@@ -154,6 +155,7 @@ impl State {
             active_session,
             prompt_queue: VecDeque::new(),
             streaming: false,
+            stream_abort: None,
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
             } else {
@@ -267,6 +269,10 @@ impl State {
             return true;
         }
         if !self.picker_open {
+            if ev.key == Key::Escape && self.streaming {
+                self.stop_streaming();
+                return true;
+            }
             return false;
         }
         let filtered = self.filtered_workspaces();
@@ -401,6 +407,16 @@ impl State {
         self.dispatch_prompt(prompt);
     }
 
+    fn stop_streaming(&mut self) {
+        if let Some(handle) = self.stream_abort.take() {
+            handle.abort();
+        }
+        self.streaming = false;
+        self.prompt_queue.clear();
+        self.status = "Stopped".to_string();
+        self.persist();
+    }
+
     fn dispatch_prompt(&mut self, prompt: String) {
         let Some(client) = self.client() else {
             self.status = "Configure server URL in Settings".to_string();
@@ -439,7 +455,7 @@ impl State {
         };
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let res = client
                 .chat_stream(&req, |ev| match ev {
                     ChatEvent::Delta { content } => {
@@ -470,6 +486,7 @@ impl State {
                 }
             }
         });
+        self.stream_abort = Some(handle.abort_handle());
     }
 
     fn save_settings(&mut self) {
@@ -1305,6 +1322,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(text(format!("{active_ws_name}{queue_badge}")).font(LABEL_SM).color(muted))
                 .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
 
+            let action_btn = if s.streaming && !can_send {
+                el().key("stop-btn")
+                    .role("button")
+                    .label("Stop")
+                    .size(28.0, 28.0)
+                    .radius(6.0)
+                    .center()
+                    .fill(fg)
+                    .hover(fg.alpha(0.88))
+                    .on_press(|s: &mut State| s.stop_streaming())
+                    .child(icon(&ic::STOP, 13.0).color(bg))
+            } else {
+                submit_button(can_send, dark, fg, bg)
+                    .on_press(|s: &mut State| s.send_prompt())
+            };
+
             let composer_toolbar = row()
                 .w_full()
                 .px(10.0)
@@ -1312,10 +1345,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .center_y()
                 .justify_between()
                 .child(composer_ws_btn)
-                .child(
-                    submit_button(can_send, dark, fg, bg)
-                        .on_press(|s: &mut State| s.send_prompt()),
-                );
+                .child(action_btn);
 
             let composer_card = col()
                 .key("composer")
