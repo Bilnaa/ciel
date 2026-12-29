@@ -1,61 +1,61 @@
 # hermes-desk
 
-Utiliser une instance centrale de [Hermes Agent](https://hermes-agent.nousresearch.com/) comme si elle était installée sur une autre machine : espace de travail distant monté côté Hermes, et une application de bureau (Rune) qui parlent à la même instance qu'en local.
+Use a central [Hermes Agent](https://hermes-agent.nousresearch.com/) instance as if it were installed on another machine: a remote workspace mounted on the Hermes side, and a desktop application (Rune) that talks to the same instance it would locally.
 
-Le dépôt est un espace de travail Rust de quatre crates :
+The repository is a Rust workspace of four crates:
 
-| Crate | Rôle |
+| Crate | Role |
 | --- | --- |
-| `crates/core` (`hermes-desk-core`) | Protocole partagé, exécuteur local confiné, hub HTTP/SSE (Axum), client HTTP/SSE, serveur MCP stdio. |
-| `crates/cli` (`hermes-desk`) | Un seul binaire : `serve`, `mcp`, `connect`, `workspaces`, `config`. |
-| `crates/app` (`hermes-desk-app`) | Application de bureau : interface, chat en continu, pièces jointes, terminal interactif. S'appuie sur Rune et sur les composants OpenCode (`rune_kit`, `rune_theme_opencode`). |
-| `crates/terminal` (`hermes-desk-terminal`) | Cœur de terminal VT (`libghostty-vt` v1.4.0, commit `83fb95624b`) et rendu d'écran, repris du paquet terminal d'OpenCode. |
+| `crates/core` (`hermes-desk-core`) | Shared protocol, confined local executor, HTTP/SSE hub (Axum), HTTP/SSE client, stdio MCP server. |
+| `crates/cli` (`hermes-desk`) | A single binary: `serve`, `mcp`, `connect`, `workspaces`, `config`. |
+| `crates/app` (`hermes-desk-app`) | Desktop application: interface, streaming chat, attachments, interactive terminal. Built on Rune and on OpenCode's components (`rune_kit`, `rune_theme_opencode`). |
+| `crates/terminal` (`hermes-desk-terminal`) | VT terminal core (`libghostty-vt` v1.4.0, commit `83fb95624b`) and screen rendering, taken from OpenCode's terminal package. |
 
-## Comment ça tient ensemble
+## How it fits together
 
 ```
-machine Hermes (WSL, serveur…)                Mac / PC
+machine Hermes (WSL, server…)                Mac / PC
 ┌──────────────────────────────────┐        ┌──────────────────────────┐
 │ hermes-desk serve  (hub 7790)    │ ◄────► │ hermes-desk-app          │
 │   ├─ /chat  → Hermes API server  │  HTTP  │   chat, terminal, image  │
 │   ├─ /media, /sessions, …        │  + SSE │   config ~/.config/      │
-│   └─ /agent/* → montages MCP     │        └──────────────────────────┘
+│   └─ /agent/* → MCP mounts       │        └──────────────────────────┘
 │ hermes-desk mcp (stdio)          │
 │   └─ Hermes : mcp_servers.hermes_desk
 └──────────────────────────────────┘
 ```
 
-- **Le hub** (`serve`) tourne à côté de Hermes. Il relaie les messages de l'application vers le serveur d'API de Hermes, sert les pièces jointes `MEDIA:` émises par l'agent, et donne les titres de session et la liste des sessions.
-- **Le serveur MCP** (`mcp`) expose à Hermes les dossiers montés par les postes clients (`connect`), pour que l'agent lise, écrive, modifie et exécute dessus.
-- **L'application** (`hermes-desk-app`) est le poste client : un onglet par session, l'historique, le déroulé des appels d'outils, les images (clic pour agrandir) et un terminal.
+- **The hub** (`serve`) runs next to Hermes. It relays the application's messages to Hermes' API server, serves the `MEDIA:` attachments the agent emits, and provides session titles and the session list.
+- **The MCP server** (`mcp`) exposes to Hermes the folders mounted by client machines (`connect`), so the agent can read, write, edit and run on them.
+- **The application** (`hermes-desk-app`) is the client: one tab per session, history, the tool-call trail, images (click to enlarge) and a terminal.
 
-### Routes du hub
+### Hub routes
 
-Toutes les routes exigent `Authorization: Bearer <token>` sauf `/health`.
+Every route requires `Authorization: Bearer <token>` except `/health`.
 
-| Méthode | Route | Effet |
+| Method | Route | Effect |
 | --- | --- | --- |
-| GET | `/health` | État du hub. |
-| GET | `/workspaces` | Dossiers montés. |
-| POST | `/workspaces/{id}/call` | Appel d'un outil de l'exécuteur sur un montage. |
-| POST | `/agent/register`, `/agent/unregister` | Un poste annonce un montage. |
-| GET | `/agent/poll` | Un montage attend un appel d'outil de Hermes. |
-| POST | `/agent/reply` | Réponse de l'exécuteur distant. |
-| POST | `/chat` | Tour de conversation vers Hermes, flux SSE (`ChatEvent`). `stream: false` pour une réponse simple. |
-| GET | `/sessions` | Sessions `api_server` de Hermes (id, titre, date, nombre de messages). |
-| GET | `/session-title?id=<sid>` | Titre d'une session, tel que Hermes l'a nommée. |
-| GET | `/media?path=<absolu>` | Contenu d'une pièce jointe `MEDIA:` (chemin absolu, fichier régulier, sous `$HOME` ou `/tmp`, 64 Mo max). |
+| GET | `/health` | Hub status. |
+| GET | `/workspaces` | Mounted folders. |
+| POST | `/workspaces/{id}/call` | Call an executor tool on a mount. |
+| POST | `/agent/register`, `/agent/unregister` | A client machine announces a mount. |
+| GET | `/agent/poll` | A mount waits for a tool call from Hermes. |
+| POST | `/agent/reply` | Reply from the remote executor. |
+| POST | `/chat` | Conversation turn to Hermes, SSE stream (`ChatEvent`). `stream: false` for a plain response. |
+| GET | `/sessions` | Hermes `api_server` sessions (id, title, date, message count). |
+| GET | `/session-title?id=<sid>` | A session's title, as named by Hermes. |
+| GET | `/media?path=<absolute>` | Contents of a `MEDIA:` attachment (absolute path, regular file, under `$HOME` or `/tmp`, 64 MB max). |
 
-## Prérequis
+## Requirements
 
-- Rust stable récent (édition 2021 pour `core`, `cli`, `app` ; **édition 2024** pour `terminal`).
-- Pour `hermes-desk-terminal` : `zig` 0.17 ou un cache chaud ; `build.rs` télécharge et construit `libghostty-vt` une fois, ou utilise `GHOSTTY_VT_LIB=/chemin/libghostty-vt.a`.
-- Pour l'application : macOS (le poste client vise macOS ; Windows et Linux ne sont pas testés).
+- Recent stable Rust (edition 2021 for `core`, `cli`, `app`; **edition 2024** for `terminal`).
+- For `hermes-desk-terminal`: `zig` 0.17 or a warm cache; `build.rs` downloads and builds `libghostty-vt` once, or uses `GHOSTTY_VT_LIB=/path/libghostty-vt.a`.
+- For the application: macOS (the client targets macOS; Windows and Linux are untested).
 
-## Construire
+## Building
 
 ```sh
-cargo build --release                 # les quatre crates
+cargo build --release                 # all four crates
 cargo build --release -p hermes-desk-cli
 cargo build --release -p hermes-desk-app
 cargo test --workspace
@@ -63,28 +63,28 @@ cargo test --workspace
 
 ## Configuration
 
-Fichier : `~/.config/hermes-desk/config.toml` (ou `$XDG_CONFIG_HOME/hermes-desk/config.toml`).
+File: `~/.config/hermes-desk/config.toml` (or `$XDG_CONFIG_HOME/hermes-desk/config.toml`).
 
-| Clé | Variable d'environnement | Défaut | Rôle |
+| Key | Environment variable | Default | Role |
 | --- | --- | --- | --- |
-| `server_url` | `HERMES_DESK_URL` | `http://127.0.0.1:7790` | Adresse du hub. |
-| `token` | `HERMES_DESK_TOKEN` | — | Jeton partagé entre le hub et les clients. |
-| `hermes_url` | `HERMES_API_URL` | `http://127.0.0.1:8642/v1/chat/completions` | Serveur d'API de Hermes. |
-| `hermes_key` | `HERMES_API_KEY` puis `API_SERVER_KEY` | — | Clé du serveur d'API. |
-| `hermes_db` | `HERMES_STATE_DB` | — | `state.db` du profil Hermes, pour les titres et la liste des sessions. |
+| `server_url` | `HERMES_DESK_URL` | `http://127.0.0.1:7790` | Hub address. |
+| `token` | `HERMES_DESK_TOKEN` | — | Shared token between the hub and clients. |
+| `hermes_url` | `HERMES_API_URL` | `http://127.0.0.1:8642/v1/chat/completions` | Hermes API server. |
+| `hermes_key` | `HERMES_API_KEY` then `API_SERVER_KEY` | — | API server key. |
+| `hermes_db` | `HERMES_STATE_DB` | — | The Hermes profile's `state.db`, for titles and the session list. |
 
-Les variables d'environnement l'emportent sur le fichier.
+Environment variables override the file.
 
-## Démarrer
+## Running
 
-1. Le hub, à côté de Hermes :
+1. The hub, next to Hermes:
 
    ```sh
-   HERMES_API_KEY=... HERMES_DESK_TOKEN=... HERMES_STATE_DB=~/.hermes/profiles/<profil>/state.db \
+   HERMES_API_KEY=... HERMES_DESK_TOKEN=... HERMES_STATE_DB=~/.hermes/profiles/<profile>/state.db \
      hermes-desk serve --host 127.0.0.1 --port 7792
    ```
 
-2. Le serveur MCP dans la configuration de Hermes :
+2. The MCP server in Hermes' configuration:
 
    ```yaml
    mcp_servers:
@@ -96,34 +96,34 @@ Les variables d'environnement l'emportent sur le fichier.
          HERMES_DESK_TOKEN: "..."
    ```
 
-3. Sur le poste client, monter un dossier puis converser :
+3. On the client machine, mount a folder and talk:
 
    ```sh
-   hermes-desk config --set-server http://<hote>:7792 --set-token <token>
+   hermes-desk config --set-server http://<host>:7792 --set-token <token>
    hermes-desk connect .
    ```
 
-   Ou ouvrir l'application, renseigner l'adresse du hub et le jeton dans **Réglages**, et discuter.
+   Or open the application, enter the hub address and token in **Settings**, and start chatting.
 
-## Pièces jointes
+## Attachments
 
-L'agent annonce une image en fin de réponse par une ligne `MEDIA:<chemin absolu>`, sur le côté machine Hermes. L'application retire cette ligne du texte, demande le fichier au hub (`GET /media`), et l'affiche dans la conversation. Un clic l'ouvre en plein écran : zoom, déplacement, Échap ou clic sur le fond pour fermer.
+The agent announces an image at the end of a reply with a `MEDIA:<absolute path>` line, on the machine running Hermes. The application strips that line from the text, requests the file from the hub (`GET /media`), and displays it in the conversation. A click opens it full screen: zoom, pan, Escape or clicking the backdrop to close.
 
 ## Terminal
 
-`hermes-desk-terminal` embarque `libghostty-vt` et son rendu. Il sert le terminal interactif de l'application : un vrai shell, saisi directement dans la grille, sans zone de saisie séparée.
+`hermes-desk-terminal` embeds `libghostty-vt` and its rendering. It powers the application's interactive terminal: a real shell, typed directly into the grid, with no separate input box.
 
-## Contrôles
+## Checks
 
-Les mêmes garde-fous que la CI OpenCode, en plus léger :
+The same guardrails as OpenCode's CI, only lighter:
 
 ```sh
-bash scripts/guardrails.sh         # cargo fmt --check puis clippy -D warnings
+bash scripts/guardrails.sh         # cargo fmt --check then clippy -D warnings
 cargo test --workspace
 ```
 
-`.github/workflows/check.yml` les rejoue sur chaque PR et sur `main` (Ubuntu 24.04, cache Cargo et cache `libghostty-vt`). `rust-toolchain.toml` fixe la version de Rust du dépôt.
+`.github/workflows/check.yml` replays them on every pull request and on `main` (Ubuntu 24.04, Cargo cache and `libghostty-vt` cache). `rust-toolchain.toml` pins the repository's Rust version.
 
-## Licence
+## License
 
-MIT — voir [`LICENSE`](LICENSE).
+MIT — see [`LICENSE`](LICENSE).
