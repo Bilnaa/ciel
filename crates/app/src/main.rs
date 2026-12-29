@@ -2754,7 +2754,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(bg_deep)
         .leading(sidebar_btn)
         .leading(search_btn)
-        .leading(tab_strip)
+        // Kit titlebar `tabs` slot: takes the space between the sides and shrinks cleanly, so
+        // every pill and the `+` stay visible instead of being clipped inside `leading`.
+        .tabs(tab_strip)
         .trailing(
             el()
                 .key("toggle-side-panel")
