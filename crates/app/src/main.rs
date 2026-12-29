@@ -37,6 +37,23 @@ enum Tab {
     Settings,
 }
 
+/// OpenCode side region (`features/panels`): New Tab launchers, Review, Open file.
+#[derive(Clone, PartialEq, Eq)]
+enum SidePanel {
+    Launcher,
+    Review,
+    Files,
+    File(String),
+}
+
+fn run_git(root: &str, args: &[&str]) -> String {
+    match std::process::Command::new("git").arg("-C").arg(root).args(args).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+        Err(e) => format!("git unavailable: {e}"),
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ToolStep {
     #[serde(default)]
@@ -123,6 +140,9 @@ struct State {
     stream_started: Option<std::time::Instant>,
     collapsed_tools: std::collections::HashSet<String>,
     project_icons: std::collections::HashMap<String, Option<rune::Pixels>>,
+    side_panel: Option<SidePanel>,
+    panel_body: String,
+    panel_files: Vec<String>,
     status: String,
     rx: Receiver<UiEvent>,
     tx: Sender<UiEvent>,
@@ -194,6 +214,9 @@ impl State {
             stream_started: None,
             collapsed_tools: std::collections::HashSet::new(),
             project_icons: std::collections::HashMap::new(),
+            side_panel: None,
+            panel_body: String::new(),
+            panel_files: Vec::new(),
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
             } else {
@@ -294,7 +317,66 @@ impl State {
             .collect()
     }
 
+    fn local_root(&self) -> Option<String> {
+        let root = self.active_workspace_info()?.root.clone();
+        std::path::Path::new(&root).is_dir().then_some(root)
+    }
+
+    fn open_panel(&mut self, panel: SidePanel) {
+        let root = self.local_root();
+        match (&panel, root) {
+            (SidePanel::Launcher, _) => {}
+            (_, None) => {
+                self.panel_body = "Workspace not available on this machine.".to_string();
+                self.panel_files.clear();
+            }
+            (SidePanel::Review, Some(r)) => {
+                let status = run_git(&r, &["status", "--short", "--branch"]);
+                let mut diff = run_git(&r, &["diff", "HEAD", "--stat", "--patch"]);
+                if diff.len() > 120_000 {
+                    diff.truncate(120_000);
+                    diff.push_str("\n… (truncated)");
+                }
+                self.panel_body = if diff.trim().is_empty() {
+                    format!("```\n{}\n```\n\nNo changes.", status.trim_end())
+                } else {
+                    format!("```\n{}\n```\n\n```diff\n{}\n```", status.trim_end(), diff.trim_end())
+                };
+            }
+            (SidePanel::Files, Some(r)) => {
+                let out = run_git(&r, &["ls-files", "--cached", "--others", "--exclude-standard"]);
+                self.panel_files = out.lines().take(500).map(str::to_string).collect();
+            }
+            (SidePanel::File(f), Some(r)) => {
+                let path = std::path::Path::new(&r).join(f);
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+                self.panel_body = match std::fs::read(&path) {
+                    Ok(b) if b.len() > 400_000 => "File too large to preview.".to_string(),
+                    Ok(b) => match String::from_utf8(b) {
+                        Ok(t) => format!("```{ext}\n{}\n```", t.trim_end()),
+                        Err(_) => "Binary file.".to_string(),
+                    },
+                    Err(e) => format!("Cannot read file: {e}"),
+                };
+            }
+        }
+        self.side_panel = Some(panel);
+    }
+
     fn handle_key(&mut self, ev: &KeyEvent) -> bool {
+        if ev.mods.ctrl && ev.mods.cmd {
+            if let Key::Text(t) = &ev.key {
+                let t = t.to_lowercase();
+                if t == "r" {
+                    self.open_panel(SidePanel::Review);
+                    return true;
+                }
+                if t == "p" {
+                    self.open_panel(SidePanel::Files);
+                    return true;
+                }
+            }
+        }
         let is_cmd_k = ev.key == Key::Command('k')
             || ((ev.mods.cmd || ev.mods.ctrl)
                 && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k")));
@@ -1460,6 +1542,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .leading(sidebar_btn)
         .leading(search_btn)
         .leading(tab_strip)
+        .trailing(
+            el()
+                .key("toggle-side-panel")
+                .role("button")
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .center()
+                .hover(hover_bg)
+                .press(pressed_bg)
+                .on_press(|s: &mut State| {
+                    s.side_panel = if s.side_panel.is_some() { None } else { Some(SidePanel::Launcher) };
+                })
+                .child(icon(&ic::LAYOUT_RIGHT, 16.0).color(if s.side_panel.is_some() { fg } else { muted })),
+        )
         .build(k);
 
     // Sidebar (OpenCode 240pt vertical sidebar, clean inset padding, no theme button clutter)
@@ -2080,6 +2176,78 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         body = body.pl(8.0);
     }
     body = body.child(panel_frame);
+    if let Some(panel) = s.side_panel.clone() {
+        // OpenCode `side-launchers`: 41pt cards, 8 radius, 0.5 border, keycap chips.
+        let launcher = |key: &'static str, glyph: &'static Icon, title: &'static str, caps: &'static str, target: SidePanel| {
+            row()
+                .key(key)
+                .role("button")
+                .w_full()
+                .h(41.0)
+                .px(14.0)
+                .gap(16.0)
+                .center_y()
+                .radius(8.0)
+                .fill(surface_raised)
+                .border(0.5, border)
+                .hover(hover_bg)
+                .on_press(move |s: &mut State| s.open_panel(target.clone()))
+                .child(
+                    row().gap(8.0).center_y().grow(1.0).min_w(0.0)
+                        .child(icon(glyph, 16.0).color(muted))
+                        .child(text(title).font(BODY).color(fg)),
+                )
+                .child(text(caps).font(LABEL_SM).color(muted))
+        };
+        let header = |title: String| {
+            row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
+                .child(
+                    el().key("panel-back").role("button").size(22.0, 22.0).radius(5.0).center()
+                        .hover(hover_bg)
+                        .on_press(|s: &mut State| s.side_panel = Some(SidePanel::Launcher))
+                        .child(icon(&ic::ARROW_LEFT, 14.0).color(muted)),
+                )
+                .child(text(title).font(LABEL).color(fg).truncate().grow(1.0).shrink().min_w(0.0))
+                .child(
+                    el().key("panel-close").role("button").size(22.0, 22.0).radius(5.0).center()
+                        .hover(hover_bg)
+                        .on_press(|s: &mut State| s.side_panel = None)
+                        .child(icon(&ic::CLOSE, 14.0).color(muted)),
+                )
+        };
+        let content: El = match &panel {
+            SidePanel::Launcher => col().w_full().grow(1.0).min_h(0.0).px(24.0).pt(48.0).gap(12.0)
+                .child(launcher("launch-review", &ic::REVIEW, "Review", "⌃⌘R", SidePanel::Review))
+                .child(launcher("launch-files", &ic::CODE_LINES, "Open file", "⌃⌘P", SidePanel::Files))
+                .child(launcher("launch-terminal", &ic::CONSOLE, "Terminal (soon)", "⌃⌥T", SidePanel::Launcher)),
+            SidePanel::Files => {
+                let mut list = col().key("panel-files").w_full().gap(1.0).px(8.0);
+                for f in &s.panel_files {
+                    let fp = f.clone();
+                    list = list.child(
+                        row().key(format!("pf-{f}")).role("button").w_full().h(24.0).px(8.0).center_y().radius(5.0)
+                            .hover(hover_bg)
+                            .on_press(move |s: &mut State| s.open_panel(SidePanel::File(fp.clone())))
+                            .child(text(f.clone()).font(LABEL_SM).color(fg).truncate()),
+                    );
+                }
+                col().w_full().grow(1.0).min_h(0.0)
+                    .child(header(format!("Open file · {}", s.panel_files.len())))
+                    .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }))
+            }
+            SidePanel::Review | SidePanel::File(_) => {
+                let title = match &panel { SidePanel::File(f) => f.clone(), _ => "Review".to_string() };
+                let md = Markdown::new(s.panel_body.clone()).key("panel-md").selectable(true).build(k);
+                col().w_full().grow(1.0).min_h(0.0)
+                    .child(header(title))
+                    .child(col().w_full().grow(1.0).min_h(0.0).px(12.0).pb(12.0).child(md).scroll(ScrollSpec { stick_bottom: false }))
+            }
+        };
+        body = body.child(
+            el().key("side-region").w(480.0).h_full().ml(8.0).radius(10.0).fill(bg).border(1.0, border).clip_soft(10.0)
+                .child(content),
+        );
+    }
 
     let root = col()
         .w_full()
