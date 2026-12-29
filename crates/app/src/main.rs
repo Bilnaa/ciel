@@ -347,6 +347,10 @@ enum UiEvent {
         output_tokens: u64,
     },
     ChatError(String),
+    ChatReconnecting {
+        attempt: u32,
+        max: u32,
+    },
     MediaLoaded {
         path: String,
         state: MediaState,
@@ -2174,6 +2178,14 @@ impl State {
                     ChatEvent::Error { error } => {
                         let _ = tx.send(UiEvent::ChatError(error));
                     }
+                    ChatEvent::Reconnecting { attempt, max } => {
+                        let _ = tx.send(UiEvent::ChatReconnecting { attempt, max });
+                        if let Ok(g) = waker.lock() {
+                            if let Some(w) = g.as_ref() {
+                                w();
+                            }
+                        }
+                    }
                     ChatEvent::Done {
                         input_tokens,
                         output_tokens,
@@ -2522,6 +2534,12 @@ impl State {
                     }
                     self.streaming = false;
                     self.status = format!("Error: {err}");
+                    self.persist();
+                }
+                UiEvent::ChatReconnecting { attempt, max } => {
+                    // The round keeps running on the hub: show that we are picking the stream
+                    // back up instead of looking stuck on "Thinking".
+                    self.status = format!("Connection lost · resuming ({attempt}/{max})");
                     self.persist();
                 }
             }

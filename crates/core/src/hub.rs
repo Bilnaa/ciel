@@ -40,10 +40,105 @@ struct WorkspaceEntry {
     pending: HashMap<String, oneshot::Sender<ToolResponse>>,
 }
 
+/// Event log of one chat round. The `POST /chat` stream and any `GET /chat/run/{id}?after=N`
+/// subscriber read the same buffer, so a dropped SSE connection resumes at the last event it
+/// saw instead of losing the round. Finished rounds stay around for `RUN_TTL` so the client's
+/// reconnect still finds them.
+struct ChatRun {
+    events: std::sync::Mutex<Vec<String>>,
+    seq: tokio::sync::watch::Sender<u64>,
+    done: std::sync::atomic::AtomicBool,
+    finished_at: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// How long a finished round stays resumable.
+const RUN_TTL: Duration = Duration::from_secs(300);
+
+impl ChatRun {
+    fn new() -> Arc<Self> {
+        let (seq, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(Self {
+            events: std::sync::Mutex::new(Vec::new()),
+            seq,
+            done: std::sync::atomic::AtomicBool::new(false),
+            finished_at: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn push(&self, ev: &ChatEvent) {
+        let mut events = self.events.lock().unwrap();
+        if let Ok(text) = serde_json::to_string(ev) {
+            events.push(text);
+        }
+        let _ = self.seq.send(events.len() as u64);
+    }
+
+    fn finish(&self) {
+        *self.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.seq.send(self.events.lock().unwrap().len() as u64);
+    }
+
+    fn snapshot(&self) -> (Vec<String>, bool) {
+        (
+            self.events.lock().unwrap().clone(),
+            self.done.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+}
+
+/// Drops rounds that finished more than `RUN_TTL` ago.
+fn prune_runs(map: &mut HashMap<String, Arc<ChatRun>>) {
+    map.retain(|_, run| match *run.finished_at.lock().unwrap() {
+        Some(t) => t.elapsed() < RUN_TTL,
+        None => true,
+    });
+}
+
+/// SSE view of a run from event index `after`; ends after the `Done` event.
+fn sse_from_run(run: Arc<ChatRun>, after: usize) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(256);
+    tokio::spawn(async move {
+        let mut seq = run.seq.subscribe();
+        let mut next = after;
+        loop {
+            let (events, done) = run.snapshot();
+            while next < events.len() {
+                if tx
+                    .send(Ok(Event::default().data(events[next].clone())))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                next += 1;
+            }
+            if done {
+                return;
+            }
+            if seq.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Tags a stream response with the round id the client needs to resume it.
+fn with_round_header(mut resp: Response, round_id: &str) -> Response {
+    if let Ok(v) = axum::http::HeaderValue::from_str(round_id) {
+        resp.headers_mut().insert("x-chat-run", v);
+    }
+    resp
+}
+
 pub struct HubState {
     cfg: HubConfig,
     workspaces: Mutex<HashMap<String, WorkspaceEntry>>,
     sessions: Mutex<HashMap<String, String>>,
+    chats: Mutex<HashMap<String, Arc<ChatRun>>>,
     http: reqwest::Client,
 }
 
@@ -69,6 +164,7 @@ impl HubState {
             cfg,
             workspaces: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            chats: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(600))
                 .build()
@@ -100,6 +196,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/agent/heartbeat", post(agent_heartbeat))
         .route("/agent/reply", post(agent_reply))
         .route("/chat", post(chat_endpoint))
+        .route("/chat/run/{run_id}", get(chat_run))
         .route("/sessions", get(list_sessions))
         .route("/session-title", get(session_title))
         .route("/media", get(media_file))
@@ -418,33 +515,24 @@ async fn chat_endpoint(
             .session_id
             .unwrap_or_else(|| format!("echo-{session_key}"));
         if req.stream {
-            let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
-            let reply_clone = reply.clone();
-            let sid_clone = sid.clone();
-            tokio::spawn(async move {
-                let delta = ChatEvent::Delta {
-                    content: reply_clone.clone(),
-                };
-                let _ = tx
-                    .send(Ok(
-                        Event::default().data(serde_json::to_string(&delta).unwrap())
-                    ))
-                    .await;
-                let done = ChatEvent::Done {
-                    session_id: Some(sid_clone),
-                    reply: reply_clone,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                };
-                let _ = tx
-                    .send(Ok(
-                        Event::default().data(serde_json::to_string(&done).unwrap())
-                    ))
-                    .await;
+            let round_id = uuid::Uuid::new_v4().to_string();
+            let round = ChatRun::new();
+            round.push(&ChatEvent::Delta {
+                content: reply.clone(),
             });
-            return Sse::new(ReceiverStream::new(rx))
-                .keep_alive(KeepAlive::default())
-                .into_response();
+            round.push(&ChatEvent::Done {
+                session_id: Some(sid),
+                reply,
+                input_tokens: 0,
+                output_tokens: 0,
+            });
+            round.finish();
+            {
+                let mut chats = state.chats.lock().await;
+                prune_runs(&mut chats);
+                chats.insert(round_id.clone(), round.clone());
+            }
+            return with_round_header(sse_from_run(round, 0), &round_id);
         }
         return Json(json!({"ok": true, "reply": reply, "session_id": sid})).into_response();
     }
@@ -515,7 +603,16 @@ async fn chat_endpoint(
                 .into_response(),
         }
     } else {
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+        // The round gets an id up front: the client sends it back to /chat/run/{id} to resume
+        // the stream after a drop, and this first stream is just an early subscriber.
+        let round_id = uuid::Uuid::new_v4().to_string();
+        let round = ChatRun::new();
+        {
+            let mut chats = state.chats.lock().await;
+            prune_runs(&mut chats);
+            chats.insert(round_id.clone(), round.clone());
+        }
+        let log = round.clone();
         let state_clone = state.clone();
         let msg_text = req.message.clone();
         let context_text = context.clone();
@@ -553,11 +650,7 @@ async fn chat_endpoint(
                     let ev = ChatEvent::Error {
                         error: e.to_string(),
                     };
-                    let _ = tx
-                        .send(Ok(
-                            Event::default().data(serde_json::to_string(&ev).unwrap())
-                        ))
-                        .await;
+                    log.push(&ev);
                     return;
                 }
             };
@@ -567,11 +660,7 @@ async fn chat_endpoint(
                 let ev = ChatEvent::Error {
                     error: format!("Hermes /v1/runs HTTP {status}: {detail}"),
                 };
-                let _ = tx
-                    .send(Ok(
-                        Event::default().data(serde_json::to_string(&ev).unwrap())
-                    ))
-                    .await;
+                log.push(&ev);
                 return;
             }
             let created: Value = create_resp.json().await.unwrap_or(json!({}));
@@ -591,11 +680,7 @@ async fn chat_endpoint(
                 let ev = ChatEvent::Error {
                     error: "Hermes /v1/runs returned empty run_id".to_string(),
                 };
-                let _ = tx
-                    .send(Ok(
-                        Event::default().data(serde_json::to_string(&ev).unwrap())
-                    ))
-                    .await;
+                log.push(&ev);
                 return;
             }
             let events_url = format!("{base}/v1/runs/{run_id}/events");
@@ -611,11 +696,7 @@ async fn chat_endpoint(
                     let ev = ChatEvent::Error {
                         error: e.to_string(),
                     };
-                    let _ = tx
-                        .send(Ok(
-                            Event::default().data(serde_json::to_string(&ev).unwrap())
-                        ))
-                        .await;
+                    log.push(&ev);
                     return;
                 }
             };
@@ -625,11 +706,7 @@ async fn chat_endpoint(
                 let ev = ChatEvent::Error {
                     error: format!("Hermes events HTTP {status}: {detail}"),
                 };
-                let _ = tx
-                    .send(Ok(
-                        Event::default().data(serde_json::to_string(&ev).unwrap())
-                    ))
-                    .await;
+                log.push(&ev);
                 return;
             }
             let mut full_reply = String::new();
@@ -707,11 +784,7 @@ async fn chat_endpoint(
                         _ => None,
                     };
                     if let Some(ev) = out_ev {
-                        let _ = tx
-                            .send(Ok(
-                                Event::default().data(serde_json::to_string(&ev).unwrap())
-                            ))
-                            .await;
+                        log.push(&ev);
                     }
                 }
             }
@@ -721,15 +794,42 @@ async fn chat_endpoint(
                 input_tokens,
                 output_tokens,
             };
-            let _ = tx
-                .send(Ok(
-                    Event::default().data(serde_json::to_string(&done).unwrap())
-                ))
-                .await;
+            log.push(&done);
+            log.finish();
         });
-        Sse::new(ReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
-            .into_response()
+        with_round_header(sse_from_run(round.clone(), 0), &round_id)
+    }
+}
+
+#[derive(Deserialize)]
+struct RunQuery {
+    #[serde(default)]
+    after: usize,
+}
+
+/// Resumes a chat round from event index `after` (T3 Connect's reconnection idea applied to a
+/// chat stream): a dropped connection costs one request, not the answer.
+async fn chat_run(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(q): Query<RunQuery>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let run = state.chats.lock().await.get(&run_id).cloned();
+    match run {
+        Some(r) => sse_from_run(r, q.after),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "round expired or unknown"})),
+        )
+            .into_response(),
     }
 }
 

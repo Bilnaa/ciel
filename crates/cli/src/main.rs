@@ -203,6 +203,9 @@ async fn main() -> Result<()> {
                         ChatEvent::ToolComplete { .. } | ChatEvent::Reasoning { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
+                        ChatEvent::Reconnecting { attempt, max } => {
+                            eprintln!("\n[reconnecting {attempt}/{max}]");
+                        }
                     })
                     .await?;
                 let _ = stop_tx.send(true);
@@ -245,6 +248,9 @@ async fn main() -> Result<()> {
                         ChatEvent::ToolComplete { .. } | ChatEvent::Reasoning { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
+                        ChatEvent::Reconnecting { attempt, max } => {
+                            eprintln!("\n[reconnecting {attempt}/{max}]");
+                        }
                     })
                     .await
                 {

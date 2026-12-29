@@ -113,6 +113,13 @@ pub enum ChatEvent {
     Error {
         error: String,
     },
+    /// Emitted by the client only, between reconnection attempts: the stream dropped and we
+    /// are fetching the rest of the round from the hub. Never sent by the hub.
+    Reconnecting {
+        attempt: u32,
+        #[serde(default)]
+        max: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

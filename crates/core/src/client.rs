@@ -155,6 +155,9 @@ impl HubClient {
             .map(|s| s.to_string()))
     }
 
+    /// Streams a chat round. The round runs on the hub and its events are logged there, so a
+    /// connection drop is resumed at the last event received (`/chat/run/{round}?after=N`)
+    /// instead of losing the answer — the reconnection behaviour of T3 Connect.
     pub async fn chat_stream<F>(&self, req: &ChatRequest, mut on_event: F) -> Result<Option<String>>
     where
         F: FnMut(ChatEvent),
@@ -171,35 +174,91 @@ impl HubClient {
             let text = resp.text().await.unwrap_or_default();
             return Err(anyhow!("chat HTTP {status}: {text}"));
         }
-        let mut buf = String::new();
-        let mut session_id = None;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_string();
-                buf.drain(..=pos);
-                if let Some(data) = line.strip_prefix("data:") {
-                    let data = data.trim();
-                    if data.is_empty() {
-                        continue;
+        let round = resp
+            .headers()
+            .get("x-chat-run")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let mut st = StreamState::default();
+        let mut outcome = pump_sse(resp, &mut st, &mut on_event).await;
+        // The connection broke (or closed) before Done: resume the same round with backoff.
+        if let Some(round) = round.as_deref() {
+            for attempt in 0..12u32 {
+                if st.done {
+                    break;
+                }
+                let wait = 300 * u64::from((attempt + 1).min(6));
+                on_event(ChatEvent::Reconnecting {
+                    attempt: attempt + 1,
+                    max: 12,
+                });
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let sent = self
+                    .auth(self.http.get(format!("{}/chat/run/{round}", self.base_url)))
+                    .query(&[("after", st.seen.to_string())])
+                    .send()
+                    .await;
+                match sent {
+                    Ok(r) if r.status().is_success() => {
+                        st.buf.clear();
+                        outcome = pump_sse(r, &mut st, &mut on_event).await;
                     }
-                    if let Ok(ev) = serde_json::from_str::<ChatEvent>(data) {
-                        if let ChatEvent::Done {
-                            session_id: ref sid,
-                            ..
-                        } = ev
-                        {
-                            session_id = sid.clone();
-                        }
-                        on_event(ev);
+                    Ok(r) if r.status().as_u16() == 404 => break,
+                    _ => {}
+                }
+            }
+            if st.done {
+                outcome = Ok(());
+            }
+        }
+        outcome?;
+        Ok(st.session_id)
+    }
+}
+
+/// Progress through one chat round's SSE stream, kept across reconnects.
+#[derive(Default)]
+struct StreamState {
+    /// Partial line of the current connection; cleared on resume (events are line-aligned).
+    buf: String,
+    /// Events consumed so far; `after=<seen>` asks the hub for the next one.
+    seen: usize,
+    session_id: Option<String>,
+    done: bool,
+}
+
+async fn pump_sse<F>(resp: reqwest::Response, st: &mut StreamState, on_event: &mut F) -> Result<()>
+where
+    F: FnMut(ChatEvent),
+{
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        st.buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = st.buf.find('\n') {
+            let line = st.buf[..pos].trim().to_string();
+            st.buf.drain(..=pos);
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<ChatEvent>(data) {
+                    st.seen += 1;
+                    if let ChatEvent::Done {
+                        session_id: ref sid,
+                        ..
+                    } = ev
+                    {
+                        st.session_id = sid.clone();
+                        st.done = true;
                     }
+                    on_event(ev);
                 }
             }
         }
-        Ok(session_id)
     }
+    Ok(())
 }
 
 /// Host name used when a mount loop has to re-register itself.
