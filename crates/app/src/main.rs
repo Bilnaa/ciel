@@ -181,58 +181,29 @@ struct TermSession {
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
 }
 
-/// Strips ANSI/VT escape sequences from a PTY chunk and applies carriage returns, so raw
-/// terminal bytes can be rendered as plain text lines.
-fn sanitize_term_chunk(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for n in chars.by_ref() {
-                        if ('@'..='~').contains(&n) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') | Some('P') | Some('^') | Some('_') => {
-                    chars.next();
-                    for n in chars.by_ref() {
-                        if n == '\u{07}' {
-                            break;
-                        }
-                        if n == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some(other) => {
-                    chars.next();
-                    let _ = other;
-                }
-                None => {}
-            },
-            '\r' => {
-                // Carriage return rewrites the current line from its start.
-                if let Some(pos) = out.rfind('\n') {
-                    out.truncate(pos + 1);
-                } else {
-                    out.clear();
-                }
-            }
-            '\u{08}' => {
-                out.pop();
-            }
-            '\u{07}' => {}
-            other => out.push(other),
+/// Rows/cols requested for the panel's PTY and VT parser.
+const TERM_ROWS: u16 = 40;
+const TERM_COLS: u16 = 120;
+
+/// The user's login shell. GUI-launched apps on macOS can carry SHELL=/bin/sh, which yields a
+/// POSIX-mode bash 3.2 prompt ("sh-3.2$") instead of the shell the user actually runs, so zsh is
+/// preferred unless SHELL names a real interactive shell.
+fn app_shell() -> String {
+    if let Ok(sh) = std::env::var("SHELL") {
+        let is_real = !sh.is_empty()
+            && sh != "/bin/sh"
+            && !sh.ends_with("/sh")
+            && std::path::Path::new(&sh).exists();
+        if is_real {
+            return sh;
         }
     }
-    out
+    for cand in ["/bin/zsh", "/usr/bin/zsh", "/bin/bash"] {
+        if std::path::Path::new(cand).exists() {
+            return cand.to_string();
+        }
+    }
+    "/bin/sh".to_string()
 }
 
 fn spawn_term_session(
@@ -244,23 +215,32 @@ fn spawn_term_session(
     let pair = native_pty_system()
         .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    let mut cmd = CommandBuilder::new(shell);
+    let shell = app_shell();
+    let mut cmd = CommandBuilder::new(&shell);
     cmd.arg("-l");
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
+    if let Ok(lang) = std::env::var("LANG") {
+        cmd.env("LANG", lang);
+    }
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let rows = TERM_ROWS;
+    let cols = TERM_COLS;
     std::thread::spawn(move || {
         use std::io::Read;
+        // A real VT emulator builds the screen grid (cursor moves, carriage returns, erase
+        // sequences); the panel then renders the grid instead of a raw byte stream.
+        let mut parser = vt100::Parser::new(rows, cols, 0);
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let chunk = sanitize_term_chunk(&String::from_utf8_lossy(&buf[..n]));
+                    parser.process(&buf[..n]);
+                    let chunk = parser.screen().contents();
                     if chunk.is_empty() {
                         continue;
                     }
@@ -1170,16 +1150,17 @@ impl State {
                         self.status = "Ready".to_string();
                     }
                 }
-                UiEvent::TermChunk(chunk) => {
-                    self.term_output.push_str(&chunk);
-                    if self.term_output.len() > 80_000 {
-                        let cut = self.term_output.len() - 60_000;
-                        let cut = match self.term_output[cut..].find('\n') {
+                UiEvent::TermChunk(screen) => {
+                    let mut text = screen.trim_end().to_string();
+                    if text.len() > 80_000 {
+                        let cut = text.len() - 60_000;
+                        let cut = match text[cut..].find('\n') {
                             Some(i) => cut + i + 1,
                             None => cut,
                         };
-                        self.term_output = self.term_output[cut..].to_string();
+                        text = text[cut..].to_string();
                     }
+                    self.term_output = text;
                 }
                 UiEvent::TermOutput { cmd, output, exit_code } => {
                     self.term_running = false;
@@ -3805,6 +3786,14 @@ fn main() {
             s.sessions = vec![new_session_record(Some("mac-3.home-mobile".to_string()))];
             s.active_session = 0;
             s.side_panel = Some(SidePanel::Launcher);
+            s.status = "1 workspace".to_string();
+        }),
+        ("term", |s: &mut State| {
+            s.dark_override = Some(true);
+            s.side_panel = Some(SidePanel::Terminal);
+            let mut parser = vt100::Parser::new(TERM_ROWS, TERM_COLS, 0);
+            parser.process(b"sh\r\nsh-3.2$ ls -la\r\n\x1b[36mfile\x1b[0m   readme.md\r\nsh-3.2$ ");
+            s.term_output = parser.screen().contents().trim_end().to_string();
             s.status = "1 workspace".to_string();
         }),
         ("newws", |s: &mut State| {
