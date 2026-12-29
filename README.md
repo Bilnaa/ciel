@@ -39,6 +39,8 @@ Every route requires `Authorization: Bearer <token>` except `/health`.
 | --- | --- | --- |
 | GET | `/health` | Hub status. |
 | GET | `/workspaces` | Mounted folders. |
+| PUT | `/workspaces/{id}/name` | Rename a workspace (its label, stored on the hub; the workspace id never changes). |
+| PUT | `/workspaces/{id}/folders` | Folder linked to a workspace besides its root. The mount's executor picks it up on its next heartbeat and lets the agent read, write and run there by absolute path. |
 | POST | `/workspaces/{id}/call` | Call an executor tool on a mount. |
 | POST | `/agent/register`, `/agent/unregister` | A client machine announces a mount. |
 | GET | `/agent/poll` | A mount waits for a tool call from Hermes. |
