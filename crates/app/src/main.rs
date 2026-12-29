@@ -2993,7 +2993,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .fill(bg)
             .border(1.0, border)
             .clip_soft(10.0)
-            .child(col().w_full().h_full().min_h(0.0).child(tab_bar).child(content));
+            .child({
+                // In narrow mode the session switcher above already names the view: the
+                // panel's own 48 pt tab strip is dropped (no double tab bars).
+                let mut region = col().w_full().h_full().min_h(0.0);
+                if !narrow {
+                    region = region.child(tab_bar);
+                }
+                region.child(content)
+            });
         if narrow {
             narrow_side = Some(side_region);
         } else {
