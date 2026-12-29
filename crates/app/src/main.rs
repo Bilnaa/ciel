@@ -2454,19 +2454,21 @@ fn session_header_row(
         .color(kc.icon_faint)
         .ml(1.25)
         .mr(3.16);
-    // Title in its own button: 28 tall, px 4, 13/530 on text-base.
+    // Title in its own button: 28 tall, px 4, 13/530 on text-base. It takes the remaining
+    // space of the bar so a long title is elided with an ellipsis before the context meter.
     let title_el = row()
         .key("session-title")
         .h(28.0)
         .px(4.0)
         .center_y()
         .min_w(0.0)
-        .shrink()
+        .grow(1.0)
         .child(
             text(title)
                 .font(opencode_style::UI_MED)
                 .color(kc.text_base)
                 .truncate()
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0),
         );
@@ -2480,8 +2482,7 @@ fn session_header_row(
         .gap(0.0)
         .child(trigger)
         .child(slash)
-        .child(title_el)
-        .child(el().grow(1.0));
+        .child(title_el);
     if context_tokens > 0 {
         // The ring is the track only: Hermes reports no context window, so there is no
         // percentage to fill the arc with (`compact_progress_circle`, percent 0).
@@ -3423,7 +3424,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .or(sess.workspace_id.as_deref())
             .unwrap_or("HD");
         let ws_px = ws_info.and_then(|w| s.project_icons.get(&w.root).and_then(|o| o.as_ref()));
-        let short_title: String = sess.title.chars().take(24).collect();
         let mut tab_el = row()
             .key(format!("tab-{idx}"))
             .role("button")
@@ -3444,9 +3444,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             })
             .child(workspace_badge(ws_label, ws_px, dark))
             .child(
-                text(short_title)
+                text(sess.title.clone())
                     .font(LABEL_SM)
-                    .color(if is_active { fg } else { muted }),
+                    .color(if is_active { fg } else { muted })
+                    .truncate()
+                    .max_w(220.0),
             );
         if is_multi {
             let accent = Color::srgb_u8(99, 102, 241);
