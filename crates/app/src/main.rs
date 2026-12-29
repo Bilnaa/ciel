@@ -2334,14 +2334,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .shrink()
                             .min_w(0.0)
                             .child(
-                                text(active_ws_name)
-                                    .font(HERO)
-                                    .color(fg)
-                                    .truncate()
-                                    .shrink()
-                                    .min_w(0.0),
+                                text(active_ws_name).font(HERO).color(fg).truncate(),
                             )
-                            .child(icon(&ic::CHEVRON_DOWN, 15.0).color(muted).shrink()),
+                            .child(icon(&ic::CHEVRON_DOWN, 15.0).color(muted)),
                     )
                     .child(rule(1.5, fg.alpha(0.45)));
                 msg_list = msg_list.child(
@@ -2357,9 +2352,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .min_w(0.0)
                                 .gap(6.0)
                                 .center_y()
-                                .child(text("What should we build in").font(HERO).color(fg).shrink())
+                                .child(text("What should we build in").font(HERO).color(fg))
                                 .child(hero_ws_btn)
-                                .child(text("?").font(HERO).color(fg).shrink()),
+                                .child(text("?").font(HERO).color(fg)),
                         )
                         .child(
                             row()
