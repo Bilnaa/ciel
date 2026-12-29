@@ -79,6 +79,25 @@ pub struct ChatRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatEvent {
     Delta { content: String },
+    ToolStart {
+        #[serde(default)]
+        call_id: Option<String>,
+        tool: String,
+        #[serde(default)]
+        preview: String,
+    },
+    ToolComplete {
+        #[serde(default)]
+        call_id: Option<String>,
+        tool: String,
+        #[serde(default)]
+        duration: f64,
+        #[serde(default)]
+        error: bool,
+        #[serde(default)]
+        preview: String,
+    },
+    Reasoning { text: String },
     Done { session_id: Option<String>, reply: String },
     Error { error: String },
 }

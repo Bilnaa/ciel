@@ -193,6 +193,10 @@ async fn main() -> Result<()> {
                             print!("{content}");
                             let _ = std::io::stdout().flush();
                         }
+                        ChatEvent::ToolStart { tool, preview, .. } => {
+                            eprintln!("\n[tool] {tool} {preview}");
+                        }
+                        ChatEvent::ToolComplete { .. } | ChatEvent::Reasoning { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
                     })
@@ -231,6 +235,10 @@ async fn main() -> Result<()> {
                             print!("{content}");
                             let _ = std::io::stdout().flush();
                         }
+                        ChatEvent::ToolStart { tool, preview, .. } => {
+                            eprintln!("\n[tool] {tool} {preview}");
+                        }
+                        ChatEvent::ToolComplete { .. } | ChatEvent::Reasoning { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
                     })

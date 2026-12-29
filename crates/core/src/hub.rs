@@ -394,10 +394,36 @@ async fn chat_endpoint(
             Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
         }
     } else {
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
         let state_clone = state.clone();
+        let msg_text = req.message.clone();
+        let context_text = context.clone();
+        let session_key_clone = session_key.clone();
         tokio::spawn(async move {
-            let resp = match http_req.send().await {
+            let base = state_clone
+                .cfg
+                .hermes_url
+                .trim_end_matches('/')
+                .strip_suffix("/v1/chat/completions")
+                .unwrap_or(state_clone.cfg.hermes_url.trim_end_matches('/'));
+            let runs_url = format!("{base}/v1/runs");
+            let mut run_body = json!({
+                "model": "hermes-agent",
+                "input": msg_text,
+                "instructions": context_text,
+            });
+            if let Some(ref sid) = existing_sid {
+                run_body["session_id"] = json!(sid);
+            }
+            let create_resp = state_clone
+                .http
+                .post(&runs_url)
+                .bearer_auth(&state_clone.cfg.hermes_key)
+                .header("X-Hermes-Session-Key", format!("desk-{}", slugify(&session_key_clone)))
+                .json(&run_body)
+                .send()
+                .await;
+            let create_resp = match create_resp {
                 Ok(r) => r,
                 Err(e) => {
                     let ev = ChatEvent::Error { error: e.to_string() };
@@ -405,21 +431,48 @@ async fn chat_endpoint(
                     return;
                 }
             };
-            let new_sid = resp
-                .headers()
-                .get("x-hermes-session-id")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from)
-                .or(existing_sid);
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let detail = resp.text().await.unwrap_or_default();
-                let ev = ChatEvent::Error { error: format!("Hermes HTTP {status}: {detail}") };
+            if !create_resp.status().is_success() {
+                let status = create_resp.status();
+                let detail = create_resp.text().await.unwrap_or_default();
+                let ev = ChatEvent::Error { error: format!("Hermes /v1/runs HTTP {status}: {detail}") };
                 let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
                 return;
             }
+            let created: Value = create_resp.json().await.unwrap_or(json!({}));
+            let run_id = created["run_id"].as_str().unwrap_or("").to_string();
+            let new_sid = created["session_id"]
+                .as_str()
+                .map(String::from)
+                .or(existing_sid);
             if let Some(ref sid) = new_sid {
-                state_clone.sessions.lock().await.insert(session_key, sid.clone());
+                state_clone.sessions.lock().await.insert(session_key_clone, sid.clone());
+            }
+            if run_id.is_empty() {
+                let ev = ChatEvent::Error { error: "Hermes /v1/runs returned empty run_id".to_string() };
+                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                return;
+            }
+            let events_url = format!("{base}/v1/runs/{run_id}/events");
+            let resp = match state_clone
+                .http
+                .get(&events_url)
+                .bearer_auth(&state_clone.cfg.hermes_key)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let ev = ChatEvent::Error { error: e.to_string() };
+                    let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                    return;
+                }
+            };
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let detail = resp.text().await.unwrap_or_default();
+                let ev = ChatEvent::Error { error: format!("Hermes events HTTP {status}: {detail}") };
+                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                return;
             }
             let mut full_reply = String::new();
             let mut buf = String::new();
@@ -430,20 +483,55 @@ async fn chat_endpoint(
                 while let Some(pos) = buf.find('\n') {
                     let line = buf[..pos].trim().to_string();
                     buf.drain(..=pos);
-                    if let Some(data) = line.strip_prefix("data:") {
-                        let data = data.trim();
-                        if data == "[DONE]" || data.is_empty() {
-                            continue;
-                        }
-                        if let Ok(v) = serde_json::from_str::<Value>(data) {
-                            if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
-                                if !delta.is_empty() {
-                                    full_reply.push_str(delta);
-                                    let ev = ChatEvent::Delta { content: delta.to_string() };
-                                    let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
-                                }
+                    let Some(data) = line.strip_prefix("data:") else { continue };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                    let kind = v["event"].as_str().unwrap_or("");
+                    let out_ev = match kind {
+                        "message.delta" => {
+                            let delta = v["delta"].as_str().unwrap_or("");
+                            if delta.is_empty() {
+                                None
+                            } else {
+                                full_reply.push_str(delta);
+                                Some(ChatEvent::Delta { content: delta.to_string() })
                             }
                         }
+                        "tool.started" => Some(ChatEvent::ToolStart {
+                            call_id: v["tool_call_id"].as_str().map(String::from),
+                            tool: v["tool"].as_str().unwrap_or("tool").to_string(),
+                            preview: v["preview"].as_str().unwrap_or("").to_string(),
+                        }),
+                        "tool.completed" => Some(ChatEvent::ToolComplete {
+                            call_id: v["tool_call_id"].as_str().map(String::from),
+                            tool: v["tool"].as_str().unwrap_or("tool").to_string(),
+                            duration: v["duration"].as_f64().unwrap_or(0.0),
+                            error: v["error"].as_bool().unwrap_or(false),
+                            preview: v["preview"].as_str().unwrap_or("").to_string(),
+                        }),
+                        "reasoning.available" => {
+                            let t = v["text"].as_str().unwrap_or("");
+                            if t.is_empty() { None } else { Some(ChatEvent::Reasoning { text: t.to_string() }) }
+                        }
+                        "run.failed" => {
+                            let err = v["error"].as_str().unwrap_or("run failed").to_string();
+                            Some(ChatEvent::Error { error: err })
+                        }
+                        "run.completed" => {
+                            if full_reply.is_empty() {
+                                if let Some(out) = v["output"].as_str() {
+                                    full_reply.push_str(out);
+                                }
+                            }
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(ev) = out_ev {
+                        let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
                     }
                 }
             }

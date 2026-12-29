@@ -8,8 +8,8 @@ use hermes_desk_core::config::Config;
 use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
-    App, AppSpec, Color, Cx, El, Icon, Key, KeyEvent, ScrollSpec, Shadow, TextEdit, TextStyle, Tx,
-    Waker, col, el, icon, row, rule, text, text_input,
+    App, AppSpec, Color, Cx, Easing, El, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, Shadow,
+    TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon, row, rule, text, text_input,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -38,10 +38,29 @@ enum Tab {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct ToolStep {
+    #[serde(default)]
+    call_id: Option<String>,
+    tool: String,
+    #[serde(default)]
+    preview: String,
+    #[serde(default)]
+    running: bool,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default)]
+    error: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Message {
     id: usize,
     role: String,
     content: String,
+    #[serde(default)]
+    tools: Vec<ToolStep>,
+    #[serde(default)]
+    reasoning: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,6 +83,9 @@ enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
     ChatDelta(String),
+    ToolStart { call_id: Option<String>, tool: String, preview: String },
+    ToolComplete { call_id: Option<String>, tool: String, duration: f64, error: bool, preview: String },
+    Reasoning(String),
     ChatDone(Option<String>),
     ChatError(String),
 }
@@ -434,16 +456,20 @@ impl State {
                 id: next_id,
                 role: "You".to_string(),
                 content: prompt.clone(),
+                tools: Vec::new(),
+                reasoning: String::new(),
             });
             sess.messages.push(Message {
                 id: next_id + 1,
                 role: "Hermes".to_string(),
                 content: String::new(),
+                tools: Vec::new(),
+                reasoning: String::new(),
             });
             (sess.key.clone(), sess.session_id.clone())
         };
         self.streaming = true;
-        self.status = "Streaming...".to_string();
+        self.status = "Thinking".to_string();
         self.persist();
 
         let req = ChatRequest {
@@ -460,6 +486,30 @@ impl State {
                 .chat_stream(&req, |ev| match ev {
                     ChatEvent::Delta { content } => {
                         let _ = tx.send(UiEvent::ChatDelta(content));
+                        if let Ok(g) = waker.lock() {
+                            if let Some(w) = g.as_ref() {
+                                w();
+                            }
+                        }
+                    }
+                    ChatEvent::ToolStart { call_id, tool, preview } => {
+                        let _ = tx.send(UiEvent::ToolStart { call_id, tool, preview });
+                        if let Ok(g) = waker.lock() {
+                            if let Some(w) = g.as_ref() {
+                                w();
+                            }
+                        }
+                    }
+                    ChatEvent::ToolComplete { call_id, tool, duration, error, preview } => {
+                        let _ = tx.send(UiEvent::ToolComplete { call_id, tool, duration, error, preview });
+                        if let Ok(g) = waker.lock() {
+                            if let Some(w) = g.as_ref() {
+                                w();
+                            }
+                        }
+                    }
+                    ChatEvent::Reasoning { text } => {
+                        let _ = tx.send(UiEvent::Reasoning(text));
                         if let Ok(g) = waker.lock() {
                             if let Some(w) = g.as_ref() {
                                 w();
@@ -532,6 +582,47 @@ impl State {
                     if let Some(last) = self.current_session_mut().messages.last_mut() {
                         last.content.push_str(&chunk);
                     }
+                    self.status = "Writing".to_string();
+                }
+                UiEvent::ToolStart { call_id, tool, preview } => {
+                    self.status = tool_running_label(&tool);
+                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                        last.tools.push(ToolStep {
+                            call_id,
+                            tool,
+                            preview,
+                            running: true,
+                            duration: 0.0,
+                            error: false,
+                        });
+                    }
+                }
+                UiEvent::ToolComplete { call_id, tool, duration, error, preview } => {
+                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                        let target = if let Some(ref cid) = call_id {
+                            last.tools.iter_mut().rev().find(|t| t.call_id.as_deref() == Some(cid.as_str()))
+                        } else {
+                            last.tools.iter_mut().rev().find(|t| t.running && t.tool == tool)
+                        };
+                        if let Some(step) = target {
+                            step.running = false;
+                            step.duration = duration;
+                            step.error = error;
+                            if step.preview.is_empty() && !preview.is_empty() {
+                                step.preview = preview;
+                            }
+                        }
+                    }
+                    self.status = "Thinking".to_string();
+                }
+                UiEvent::Reasoning(chunk) => {
+                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                        if !last.reasoning.is_empty() {
+                            last.reasoning.push('\n');
+                        }
+                        last.reasoning.push_str(&chunk);
+                    }
+                    self.status = "Thinking".to_string();
                 }
                 UiEvent::ChatDone(sid) => {
                     if sid.is_some() {
@@ -559,6 +650,127 @@ impl State {
         }
         changed
     }
+}
+
+/// OpenCode `working::sweep::shimmer` (session-view/src/working/sweep.rs):
+/// light-sweep animation over a status or running tool label.
+fn shimmer_text(key: &str, words: &str, font: TextStyle, muted: Color, fg: Color) -> El {
+    let w = rune::text::measure(words, &[], font, None).0.max(24.0);
+    let band_w = (w * 0.45).max(28.0);
+    let soft = band_w * 0.45;
+    let x0 = -band_w;
+    let span = w + band_w;
+    let pass = f64::from(span / 135.0).max(0.55);
+    let period = pass + 0.35;
+    let x1 = x0 + span * (period / pass) as f32;
+    let (a, c) = (x0 / band_w, x1 / band_w);
+    let spec = |from: f32, to: f32| LoopSpec {
+        delay: 0.0,
+        ..LoopSpec::slide(period, [from, 0.0], [to, 0.0])
+            .easing(Easing::LINEAR)
+            .fps(rune::AnimRate::DEFAULT_ICON_FPS)
+            .essential(true)
+    };
+    let base = text(words).font(font).color(muted);
+    let copy = el()
+        .absolute(0.0, 0.0)
+        .w(band_w)
+        .h_full()
+        .transition(Transition::none())
+        .instant_changes()
+        .looping(spec(-a, -c))
+        .child(text(words).font(font).color(fg).absolute(0.0, 0.0));
+    let mask = el()
+        .key(key)
+        .absolute(0.0, 0.0)
+        .w(band_w)
+        .h_full()
+        .clip_fade_x_linear(soft, soft)
+        .transition(Transition::none())
+        .instant_changes()
+        .looping(spec(a, c))
+        .a11y_hidden()
+        .child(copy);
+    row().child(base).child(mask)
+}
+
+fn tool_running_label(tool: &str) -> String {
+    let t = tool.to_lowercase();
+    if t.contains("terminal") || t.contains("shell") || t.contains("exec") || t.contains("bash") {
+        "Running shell".to_string()
+    } else if t.contains("read") || t.contains("view") {
+        "Reading file".to_string()
+    } else if t.contains("search") || t.contains("grep") || t.contains("find") {
+        "Searching codebase".to_string()
+    } else if t.contains("patch") || t.contains("edit") || t.contains("write") {
+        "Editing file".to_string()
+    } else if t.contains("web") || t.contains("browser") {
+        "Browsing web".to_string()
+    } else if t.contains("delegate") || t.contains("subagent") {
+        "Running subagent".to_string()
+    } else {
+        format!("Running {tool}")
+    }
+}
+
+fn tool_verb(tool: &str, running: bool) -> String {
+    let t = tool.to_lowercase();
+    if t.contains("terminal") || t.contains("shell") || t.contains("exec") || t.contains("bash") {
+        if running { "Running" } else { "Shell" }.to_string()
+    } else if t.contains("read") || t.contains("view") {
+        if running { "Reading" } else { "Read" }.to_string()
+    } else if t.contains("search") || t.contains("grep") || t.contains("find") {
+        if running { "Searching" } else { "Searched" }.to_string()
+    } else if t.contains("patch") || t.contains("edit") {
+        if running { "Editing" } else { "Edited" }.to_string()
+    } else if t.contains("write") {
+        if running { "Writing" } else { "Wrote" }.to_string()
+    } else if t.contains("web_search") {
+        if running { "Searching web" } else { "Web search" }.to_string()
+    } else {
+        tool.to_string()
+    }
+}
+
+/// OpenCode-style compact tool activity row (session-view/src/tools + activity/event_row.rs).
+fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color, border: Color, surface: Color) -> El {
+    let verb = tool_verb(&step.tool, step.running);
+    let mut r = row()
+        .key(key)
+        .w_full()
+        .px(10.0)
+        .py(5.0)
+        .gap(8.0)
+        .radius(6.0)
+        .center_y()
+        .fill(surface)
+        .border(1.0, border);
+    if step.running {
+        r = r.child(shimmer_text(&format!("{key}-shimmer"), &verb, LABEL_SM, muted, fg));
+    } else {
+        let mark = if step.error { "!" } else { "✓" };
+        let mark_color = if step.error { Color::srgb_u8(224, 92, 92) } else { muted };
+        r = r
+            .child(text(mark).font(LABEL_SM).color(mark_color))
+            .child(text(verb).font(LABEL_SM).color(fg));
+    }
+    if !step.preview.is_empty() {
+        let short: String = step.preview.replace('\n', " ").chars().take(88).collect();
+        r = r.child(
+            text(short)
+                .font(LABEL_SM)
+                .color(muted)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    } else {
+        r = r.child(el().grow(1.0));
+    }
+    if !step.running && step.duration > 0.0 {
+        r = r.child(text(format!("{:.1}s", step.duration)).font(LABEL_SM).color(muted));
+    }
+    r
 }
 
 /// OpenCode `sidebar::action_row`: 28pt row, `px(8.0)`, `gap(8.0)`, `radius(6.0)`, icon + label.
@@ -1198,23 +1410,52 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     msg_list = msg_list.child(bubble);
                 } else {
                     let is_streaming = s.streaming && i == last_idx;
-                    let md = Markdown::new(m.content.clone())
-                        .key(format!("md-{}-{}", sess.key, m.id))
-                        .streaming(is_streaming)
-                        .selectable(true)
-                        .on_link(|_s: &mut State, url: &str| open_external_url(url))
-                        .build(k);
-                    let block = col()
+                    let mut block = col()
                         .key(format!("msg-{}-{}", sess.key, m.id))
                         .w_full()
-                        .px(4.0)
-                        .child(md);
+                        .gap(6.0)
+                        .px(4.0);
+                    if !m.reasoning.is_empty() {
+                        let summary: String = m.reasoning.replace('\n', " ").chars().take(110).collect();
+                        block = block.child(
+                            row()
+                                .key(format!("reason-{}-{}", sess.key, m.id))
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .child(text("Thought").font(LABEL_SM).color(muted))
+                                .child(text(summary).font(LABEL_SM).color(muted.alpha(0.75)).grow(1.0).shrink().min_w(0.0)),
+                        );
+                    }
+                    if !m.tools.is_empty() {
+                        let mut tools_col = col().w_full().gap(4.0);
+                        for (ti, step) in m.tools.iter().enumerate() {
+                            tools_col = tools_col.child(render_tool_step(
+                                &format!("tool-{}-{}-{}", sess.key, m.id, ti),
+                                step,
+                                fg,
+                                muted,
+                                border,
+                                surface_raised,
+                            ));
+                        }
+                        block = block.child(tools_col);
+                    }
+                    if !m.content.is_empty() {
+                        let md = Markdown::new(m.content.clone())
+                            .key(format!("md-{}-{}", sess.key, m.id))
+                            .streaming(is_streaming)
+                            .selectable(true)
+                            .on_link(|_s: &mut State, url: &str| open_external_url(url))
+                            .build(k);
+                        block = block.child(md);
+                    }
                     msg_list = msg_list.child(block);
                 }
             }
             if s.streaming {
                 let label = if s.status.is_empty() || s.status == "Ready" {
-                    "Thinking...".to_string()
+                    "Thinking".to_string()
                 } else {
                     s.status.clone()
                 };
@@ -1226,7 +1467,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .py(4.0)
                         .gap(8.0)
                         .center_y()
-                        .child(text(label).font(LABEL_SM).color(muted)),
+                        .child(shimmer_text("working-shimmer", &label, LABEL_SM, muted, fg)),
                 );
             } else if s.status.starts_with("Error:") || s.status.starts_with("Offline") {
                 msg_list = msg_list.child(
@@ -1638,11 +1879,15 @@ fn main() {
                         id: 0,
                         role: "You".to_string(),
                         content: "Run the test suite on macOS and summarize.".to_string(),
+                        tools: Vec::new(),
+                        reasoning: String::new(),
                     },
                     Message {
                         id: 1,
                         role: "Hermes".to_string(),
                         content: "### Test Suite Passed\n\nAll unit tests passed on **macOS arm64**:\n\n```sh\n./gradlew :shared:testDebugUnitTest\n# BUILD SUCCESSFUL in 4s\n```".to_string(),
+                        tools: Vec::new(),
+                        reasoning: String::new(),
                     },
                 ],
             }];
