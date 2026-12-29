@@ -23,6 +23,11 @@ use tokio::sync::watch;
 const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 const LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
 const LABEL_SM: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.02);
+/// OpenCode `settings-row-description`: 13 on 18 at 440 so multi-line descriptions wrap cleanly.
+const ROW_DESC: TextStyle = TextStyle::new(13.0, 440.0).lh(18.0).tracking(-0.04);
+/// OpenCode page header: 15 on 20 at 640 over a 13 on 24 description.
+const PAGE_TITLE: TextStyle = TextStyle::new(15.0, 640.0).lh(20.0);
+const PAGE_DESC: TextStyle = TextStyle::new(13.0, 440.0).lh(24.0);
 const TITLE: TextStyle = TextStyle::new(16.0, 560.0).lh(22.0).tracking(-0.04);
 const HERO: TextStyle = TextStyle::new(24.0, 560.0).lh(30.0).tracking(-0.04);
 const BADGE: TextStyle = TextStyle::new(10.0, 650.0).lh(12.0);
@@ -1966,11 +1971,17 @@ fn action_row(
 }
 
 /// OpenCode `features/settings/src/rows.rs`: section title 12pt above its card.
+/// OpenCode `.settings-section`: its 13/16 @530 title, 16 pt above its list.
 fn settings_section(title: &str, fg: Color, card: El) -> El {
-    col().w_full().gap(10.0).child(text(title).font(LABEL).color(fg)).child(card)
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(text(title).font(LABEL).color(fg))
+        .child(card)
 }
 
-/// OpenCode `features/settings/src/rows.rs`: rounded-8 card with 20pt horizontal inset and 0.5pt dividers.
+/// OpenCode `features/settings/src/rows.rs`: rounded-8 `layer-01` card, 20 pt horizontal
+/// inset, rows split by 0.5 pt `border-base` rules.
 fn settings_card(key: &str, surface: Color, border: Color, rows: Vec<El>) -> El {
     let n = rows.len();
     rows.into_iter().enumerate().fold(
@@ -1985,7 +1996,9 @@ fn settings_card(key: &str, surface: Color, border: Color, rows: Vec<El>) -> El 
     )
 }
 
-/// OpenCode `features/settings/src/rows.rs`: title + description on the left, control vertically centered on the right.
+/// OpenCode `setting_row`: title and description (both wrapping) on the left, the control end
+/// aligned on the right; `wrap` is `rows_wrap()` — under 520 pt the control drops below the
+/// copy instead of squeezing it to nothing.
 fn setting_row(
     key: &str,
     title: &str,
@@ -1993,25 +2006,35 @@ fn setting_row(
     fg: Color,
     muted: Color,
     control: El,
+    wrap: bool,
 ) -> El {
     let copy = col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .gap(3.0)
-        .child(text(title).font(LABEL).color(fg))
-        .child(text(description).font(LABEL_SM).color(muted));
+        .gap(4.0)
+        .child(text(title).font(LABEL).color(fg).wrap())
+        .child(text(description).font(ROW_DESC).color(muted).wrap());
+    if wrap {
+        return col()
+            .key(key)
+            .w_full()
+            .gap(16.0)
+            .py(20.0)
+            .child(copy.w_full())
+            .child(row().key("control").w_full().justify_end().child(control));
+    }
     row()
         .key(key)
         .w_full()
-        .gap(20.0)
-        .py(16.0)
-        .center_y()
+        .gap(16.0)
+        .py(20.0)
+        .items_start()
         .child(copy)
-        .child(control)
+        .child(row().key("control").justify_end().child(control))
 }
 
-/// Vertically centered compact input field for Settings rows.
+/// Vertically centered compact input field for Settings rows; `secure` masks the value.
 fn settings_input(
     key: &str,
     edit: &TextEdit,
@@ -2020,8 +2043,21 @@ fn settings_input(
     muted: Color,
     bg: Color,
     border: Color,
+    secure: bool,
     on_edit: fn(&mut State) -> &mut TextEdit,
 ) -> El {
+    let mut field = text_input(edit, BODY)
+        .key(key)
+        .single_line()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .placeholder(placeholder, muted)
+        .color(fg)
+        .on_edit(on_edit);
+    if secure {
+        field = field.secure();
+    }
     row()
         .w(320.0)
         .h(32.0)
@@ -2031,17 +2067,7 @@ fn settings_input(
         .fill(bg)
         .border(1.0, border)
         .clip_x()
-        .child(
-            text_input(edit, BODY)
-                .key(key)
-                .single_line()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .placeholder(placeholder, muted)
-                .color(fg)
-                .on_edit(on_edit),
-        )
+        .child(field)
 }
 
 /// Deterministic project icon discovery:
@@ -3344,6 +3370,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
         }
         Tab::Settings => {
+            // Measured from the panel (not the window): the settings screen lives inside it.
+            let panel_w = rune::memo::layout_size("panel-frame").map(|v| v[0]).unwrap_or(1000.0);
+            let compact = panel_w < 800.0;
+            // OpenCode `rows_wrap()`: the rows wrap their controls under their words at 520 or less.
+            let wrap_rows = panel_w < 520.0;
             let theme_seg = |key: &str, label: &str, target: Option<bool>| {
                 let active = s.dark_override == target;
                 el().key(key)
@@ -3415,8 +3446,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             muted,
                             bg,
                             border,
+                            false,
                             |s| &mut s.server_input,
                         ),
+                        wrap_rows,
                     ),
                     setting_row(
                         "row-token",
@@ -3432,8 +3465,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             muted,
                             bg,
                             border,
+                            true,
                             |s| &mut s.token_input,
                         ),
+                        wrap_rows,
                     ),
                     setting_row(
                         "row-status",
@@ -3442,6 +3477,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         fg,
                         muted,
                         save_btn,
+                        wrap_rows,
                     ),
                 ],
             );
@@ -3469,8 +3505,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             muted,
                             bg,
                             border,
+                            false,
                             |s| &mut s.mount_input,
                         ),
+                        wrap_rows,
                     ),
                     setting_row(
                         "row-mount-action",
@@ -3479,6 +3517,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         fg,
                         muted,
                         mount_btn,
+                        wrap_rows,
                     ),
                 ],
             );
@@ -3494,6 +3533,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     fg,
                     muted,
                     theme_control,
+                    wrap_rows,
                 )],
             );
 
@@ -3501,9 +3541,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // the whole screen scrolls while the rail holds at its top. 1056 box centred with
             // 24 pt gutters (256 pt rail, 728 pt page column); under 800 pt the rail collapses
             // into a bar with Back and the current page's menu.
-            let [win_w_s, _] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
-            let rail_space = if s.sidebar_open { 240.0 } else { 0.0 };
-            let compact = (win_w_s - rail_space - 48.0) < 800.0;
+
 
             let nav_item = |key: &str, glyph: &'static Icon, label: &str, target: SettingsPage| {
                 let on = s.settings_page == target;
@@ -3556,10 +3594,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(4.0)
                         .pt(if compact { 12.0 } else { 48.0 })
                         .pb(24.0)
-                        .child(text("Préférences").font(TITLE).color(fg))
+                        .child(text("Préférences").font(PAGE_TITLE).color(fg))
                         .child(
                             text("Gérez les paramètres et préférences de l'application.")
-                                .font(LABEL_SM)
+                                .font(PAGE_DESC)
                                 .color(muted)
                                 .wrap(),
                         ),
@@ -3614,7 +3652,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             } else {
                 // `settings.css`: rail 240..256 interpolating over 800..1008, page column 28 pt
                 // past the rail and -4 into the end gutter so cards span Home's 720 column.
-                let t = ((win_w_s - 800.0) / (1008.0 - 800.0)).clamp(0.0, 1.0);
+                let t = ((panel_w - 800.0) / (1008.0 - 800.0)).clamp(0.0, 1.0);
                 let rail_w = 240.0 + 16.0 * t;
                 let rail = col()
                     .key("settings-sidebar")
