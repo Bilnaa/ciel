@@ -875,6 +875,10 @@ struct State {
     project_icons: std::collections::HashMap<String, Option<rune::Pixels>>,
     /// Decoded `MEDIA:` attachments by path.
     media_states: std::collections::HashMap<String, MediaState>,
+    /// Path of the attachment open in the full-window lightbox (`rune_kit::Preview`).
+    viewing_media: Option<String>,
+    /// rune-kit's `ImageZoom`, the state `Preview` reads and writes (fit, zoom, pan, glide).
+    image_zoom: rune_kit::ImageZoom,
     side_panel: Option<SidePanel>,
     panel_body: String,
     panel_files: Vec<String>,
@@ -974,6 +978,8 @@ impl State {
             collapsed_tools: std::collections::HashSet::new(),
             project_icons: std::collections::HashMap::new(),
             media_states: std::collections::HashMap::new(),
+            viewing_media: None,
+            image_zoom: rune_kit::ImageZoom::new(),
             side_panel: None,
             panel_body: String::new(),
             panel_files: Vec::new(),
@@ -3246,14 +3252,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 let scale = (420.0 / iw.max(1) as f32).min(1.0);
                                 let w = (iw as f32 * scale).max(1.0);
                                 let h = (ih as f32 * scale).max(1.0);
+                                let open_path = path.clone();
                                 block = block.child(
                                     el()
                                         .key(key)
+                                        .role("button")
+                                        .focusable(true)
                                         .size(w, h)
                                         .radius(8.0)
                                         .border(1.0, border)
                                         .clip_x()
-                                        .pixels_fit(px, rune::SurfaceFit::Fit),
+                                        .pixels_fit(px, rune::SurfaceFit::Fit)
+                                        .on_press(move |s: &mut State| {
+                                            s.image_zoom.reset();
+                                            s.viewing_media = Some(open_path.clone());
+                                        }),
                                 );
                             }
                             Some(MediaState::Unsupported) => {
@@ -4744,6 +4757,48 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
 
+    // Full-window lightbox: rune-kit's `Preview` over the scrim (the same component OpenCode's
+    // session view uses for its images: zoom, pan, keys, Escape and the close button). It fits
+    // itself to the layer it is drawn in (`image_zoom::KEY` measured by the component).
+    if let Some(path) = &s.viewing_media {
+        if let Some(MediaState::Image(px)) = s.media_states.get(path) {
+            let (iw, ih) = px.size();
+            let name = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+            let scrim = el()
+                .key("image-viewer-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.scrim)
+                .on_press(|s: &mut State| s.viewing_media = None)
+                .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.viewing_media = None);
+            let picture = el()
+                .key("image-viewer-picture")
+                .w_full()
+                .h_full()
+                .pixels_fit(px, rune::SurfaceFit::Fill);
+            let window = rune::memo::layout_size("zoom").unwrap_or([1280.0, 820.0]);
+            let preview = rune_kit::Preview::new(
+                |s: &mut State| &mut s.image_zoom,
+                [iw as f32, ih as f32],
+                picture,
+            )
+            .label(name)
+            .icons(&ic::MINUS, &ic::PLUS)
+            .labels(
+                "Zoom arrière",
+                "Ajuster à la fenêtre",
+                "Zoom avant",
+                "Fermer",
+            )
+            .format_level(|n| format!("{n}%"))
+            .pan_cursors(false)
+            .on_close(|s: &mut State, _tx: &mut Tx| s.viewing_media = None)
+            .build(&s.image_zoom, &k, window, cx.is_reduced_motion());
+            layered = layered.child(scrim).child(preview);
+        }
+    }
+
     layered
 }
 
@@ -4902,7 +4957,13 @@ fn main() {
         s.refresh_workspaces();
     });
     spec.on_key = Some(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| s.handle_key(ev));
-    spec.poll = Some(|s: &mut State, _, _tx: &mut Tx| s.poll_events());
+    spec.poll = Some(|s: &mut State, now: f64, tx: &mut Tx| {
+        let mut again = s.poll_events();
+        if s.viewing_media.is_some() && s.image_zoom.gliding() {
+            again |= s.image_zoom.poll(now, tx);
+        }
+        again
+    });
     let app = App::new(spec);
     #[cfg(target_os = "macos")]
     let app = app.titlebar(rune::Titlebar::new(TITLEBAR_H).traffic_lights(14.0, 15.0));
