@@ -8,8 +8,8 @@ use hermes_desk_core::config::Config;
 use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
-    App, AppSpec, Color, Cx, El, Icon, ScrollSpec, Shadow, TextEdit, TextStyle, Tx, Waker,
-    col, el, icon, row, rule, text, text_input,
+    App, AppSpec, Color, Cx, El, Icon, Key, KeyEvent, ScrollSpec, Shadow, TextEdit, TextStyle, Tx,
+    Waker, col, el, icon, row, rule, text, text_input,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -22,6 +22,8 @@ const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 const LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
 const LABEL_SM: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.02);
 const TITLE: TextStyle = TextStyle::new(16.0, 560.0).lh(22.0).tracking(-0.04);
+const HERO: TextStyle = TextStyle::new(24.0, 560.0).lh(30.0).tracking(-0.04);
+const BADGE: TextStyle = TextStyle::new(10.0, 650.0).lh(12.0);
 const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 
 const SIDEBAR_W: f32 = 240.0;
@@ -70,6 +72,9 @@ struct State {
     tab: Tab,
     dark_override: Option<bool>,
     sidebar_open: bool,
+    picker_open: bool,
+    picker_query: TextEdit,
+    picker_index: usize,
     server_input: TextEdit,
     token_input: TextEdit,
     mount_input: TextEdit,
@@ -134,6 +139,9 @@ impl State {
             tab: Tab::Chat,
             dark_override: saved.dark_override,
             sidebar_open: true,
+            picker_open: false,
+            picker_query: TextEdit::new(""),
+            picker_index: 0,
             server_input: TextEdit::new(&cfg.server_url),
             token_input: TextEdit::new(&cfg.token),
             mount_input: TextEdit::new("."),
@@ -191,12 +199,105 @@ impl State {
     }
 
     fn create_session(&mut self) {
-        let rec = new_session_record(self.active_workspace.clone());
+        self.create_session_in(self.active_workspace.clone());
+    }
+
+    fn create_session_in(&mut self, workspace_id: Option<String>) {
+        self.active_workspace = workspace_id.clone();
+        let rec = new_session_record(workspace_id);
         self.sessions.insert(0, rec);
         self.active_session = 0;
         self.tab = Tab::Chat;
+        self.picker_open = false;
         self.status = "Ready".to_string();
         self.persist();
+    }
+
+    fn open_picker(&mut self) {
+        self.picker_open = true;
+        self.picker_query = TextEdit::new("");
+        self.picker_index = 0;
+        if self.workspaces.is_empty() {
+            self.refresh_workspaces();
+        }
+    }
+
+    fn close_picker(&mut self) {
+        self.picker_open = false;
+    }
+
+    fn select_workspace(&mut self, workspace_id: Option<String>) {
+        self.active_workspace = workspace_id.clone();
+        self.current_session_mut().workspace_id = workspace_id;
+        self.picker_open = false;
+        self.tab = Tab::Chat;
+        self.persist();
+    }
+
+    fn active_workspace_info(&self) -> Option<&WorkspaceInfo> {
+        let id = self.active_workspace.as_deref()?;
+        self.workspaces.iter().find(|w| w.id == id)
+    }
+
+    fn filtered_workspaces(&self) -> Vec<WorkspaceInfo> {
+        let q = self.picker_query.text.trim().to_lowercase();
+        self.workspaces
+            .iter()
+            .filter(|w| {
+                q.is_empty()
+                    || w.name.to_lowercase().contains(&q)
+                    || w.host.to_lowercase().contains(&q)
+                    || w.os.to_lowercase().contains(&q)
+                    || w.root.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn handle_key(&mut self, ev: &KeyEvent) -> bool {
+        let is_cmd_k = ev.key == Key::Command('k')
+            || ((ev.mods.cmd || ev.mods.ctrl)
+                && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k")));
+        if is_cmd_k {
+            if self.picker_open {
+                self.close_picker();
+            } else {
+                self.open_picker();
+            }
+            return true;
+        }
+        if !self.picker_open {
+            return false;
+        }
+        let filtered = self.filtered_workspaces();
+        let total = filtered.len() + 1; // +1 for "No workspace"
+        match &ev.key {
+            Key::Escape => {
+                self.close_picker();
+                true
+            }
+            Key::Down => {
+                self.picker_index = (self.picker_index + 1) % total.max(1);
+                true
+            }
+            Key::Up => {
+                self.picker_index = if self.picker_index == 0 {
+                    total.saturating_sub(1)
+                } else {
+                    self.picker_index - 1
+                };
+                true
+            }
+            Key::Enter => {
+                if self.picker_index < filtered.len() {
+                    self.select_workspace(Some(filtered[self.picker_index].id.clone()));
+                } else {
+                    self.select_workspace(None);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn refresh_workspaces(&mut self) {
@@ -547,6 +648,277 @@ fn settings_input(
         )
 }
 
+/// T3-style 2-letter colored monogram badge for a workspace.
+fn workspace_badge(name: &str, dark: bool) -> El {
+    let mut chars = name.chars().filter(|c| c.is_alphanumeric());
+    let a = chars.next().unwrap_or('W').to_ascii_uppercase();
+    let b = chars.next().unwrap_or('S').to_ascii_uppercase();
+    let code = format!("{a}{b}");
+    let palette: [(u8, u8, u8); 6] = [
+        (59, 130, 246),  // blue
+        (139, 92, 246),  // violet
+        (34, 197, 94),   // green
+        (245, 158, 11),  // amber
+        (239, 68, 68),   // red
+        (20, 184, 166),  // teal
+    ];
+    let hash = name.bytes().fold(0usize, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte as usize));
+    let (r, g, b_col) = palette[hash % palette.len()];
+    let accent = Color::srgb_u8(r, g, b_col);
+    let bg = accent.alpha(if dark { 0.22 } else { 0.14 });
+    el().size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .fill(bg)
+        .child(text(code).font(BADGE).color(accent))
+}
+
+/// T3-style compact keyboard hint pill.
+fn kbd_pill(label: &str, bg: Color, border: Color, muted: Color) -> El {
+    el().h(20.0)
+        .px(6.0)
+        .center()
+        .radius(4.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(text(label).font(BADGE).color(muted))
+}
+
+/// T3-style workspace switcher & command modal (⌘K).
+fn workspace_picker_modal(
+    s: &State,
+    dark: bool,
+    bg: Color,
+    surface: Color,
+    border: Color,
+    fg: Color,
+    muted: Color,
+    hover_bg: Color,
+    pressed_bg: Color,
+) -> El {
+    let filtered = s.filtered_workspaces();
+    let mut list = col().key("picker-list").w_full().gap(2.0).px(8.0).py(6.0);
+
+    list = list.child(
+        el().px(8.0)
+            .py(4.0)
+            .child(text("Projects").font(LABEL_SM).color(muted)),
+    );
+
+    for (idx, ws) in filtered.iter().enumerate() {
+        let id = ws.id.clone();
+        let is_current = s.active_workspace.as_deref() == Some(ws.id.as_str());
+        let is_highlighted = idx == s.picker_index;
+        let subtitle = if is_current {
+            format!("Current · {} ({}) · {}", ws.host, ws.os, ws.root)
+        } else {
+            format!("{} ({}) · {}", ws.host, ws.os, ws.root)
+        };
+        let mut item = row()
+            .key(format!("pick-ws-{}", ws.id))
+            .role("button")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(10.0)
+            .center_y()
+            .radius(7.0)
+            .fill(if is_highlighted { pressed_bg } else { Color::TRANSPARENT })
+            .hover(if is_highlighted { Color::TRANSPARENT } else { hover_bg })
+            .on_press(move |s: &mut State| s.select_workspace(Some(id.clone())))
+            .child(workspace_badge(&ws.name, dark))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(ws.name.clone()).font(LABEL).color(fg))
+                    .child(text(subtitle).font(LABEL_SM).color(muted)),
+            );
+        if is_current {
+            item = item.child(icon(&ic::CHECK, 14.0).color(fg));
+        } else if idx < 9 {
+            item = item.child(kbd_pill(&format!("⌘{}", idx + 1), bg, border, muted));
+        }
+        list = list.child(item);
+    }
+
+    // "No workspace" row (like T3's "No project")
+    let no_ws_highlighted = s.picker_index == filtered.len();
+    let no_ws_current = s.active_workspace.is_none();
+    let mut no_ws_row = row()
+        .key("pick-ws-none")
+        .role("button")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(7.0)
+        .fill(if no_ws_highlighted { pressed_bg } else { Color::TRANSPARENT })
+        .hover(if no_ws_highlighted { Color::TRANSPARENT } else { hover_bg })
+        .on_press(|s: &mut State| s.select_workspace(None))
+        .child(
+            el().size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .border(1.0, border)
+                .child(icon(&ic::CLOSE_SMALL, 11.0).color(muted)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(text("No workspace").font(LABEL).color(fg))
+                .child(text("Chat without attaching a project directory").font(LABEL_SM).color(muted)),
+        );
+    if no_ws_current {
+        no_ws_row = no_ws_row.child(icon(&ic::CHECK, 14.0).color(fg));
+    }
+    list = list.child(no_ws_row);
+
+    // Quick actions section
+    list = list
+        .child(el().py(4.0).child(rule(0.5, border)))
+        .child(el().px(8.0).py(4.0).child(text("Actions").font(LABEL_SM).color(muted)))
+        .child(
+            row()
+                .key("pick-action-new")
+                .role("button")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(10.0)
+                .center_y()
+                .radius(7.0)
+                .hover(hover_bg)
+                .on_press(|s: &mut State| s.create_session())
+                .child(icon(&ic::PLUS, 14.0).color(muted))
+                .child(text("New session in current workspace").font(LABEL).color(fg)),
+        )
+        .child(
+            row()
+                .key("pick-action-mount")
+                .role("button")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(10.0)
+                .center_y()
+                .radius(7.0)
+                .hover(hover_bg)
+                .on_press(|s: &mut State| {
+                    s.picker_open = false;
+                    s.tab = Tab::Settings;
+                })
+                .child(icon(&ic::FOLDER_ADD_LEFT, 14.0).color(muted))
+                .child(text("Mount local folder...").font(LABEL).color(fg)),
+        );
+
+    let search_bar = row()
+        .w_full()
+        .h(44.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y()
+        .child(icon(&ic::MAGNIFYING_GLASS, 15.0).color(muted))
+        .child(
+            text_input(&s.picker_query, BODY)
+                .key("picker-search")
+                .label("Search workspaces")
+                .placeholder("Search projects, host, or path...", muted)
+                .color(fg)
+                .grow(1.0)
+                .on_edit(|s: &mut State| {
+                    s.picker_index = 0;
+                    &mut s.picker_query
+                }),
+        )
+        .child(
+            el().key("picker-close")
+                .role("button")
+                .size(24.0, 24.0)
+                .radius(5.0)
+                .center()
+                .hover(hover_bg)
+                .on_press(|s: &mut State| s.close_picker())
+                .child(icon(&ic::CLOSE, 13.0).color(muted)),
+        );
+
+    let footer = row()
+        .w_full()
+        .px(14.0)
+        .py(9.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(kbd_pill("↑", bg, border, muted))
+                .child(kbd_pill("↓", bg, border, muted))
+                .child(text("Navigate").font(LABEL_SM).color(muted)),
+        )
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(kbd_pill("Enter", bg, border, muted))
+                .child(text("Select").font(LABEL_SM).color(muted)),
+        )
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(kbd_pill("Esc", bg, border, muted))
+                .child(text("Close").font(LABEL_SM).color(muted)),
+        );
+
+    let modal = col()
+        .key("workspace-picker-modal")
+        .w(520.0)
+        .max_h(480.0)
+        .radius(12.0)
+        .fill(surface)
+        .border(1.0, border)
+        .box_shadow(Shadow {
+            y: 16.0,
+            blur: 40.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(if dark { 0.55 } else { 0.22 }),
+            ..Shadow::default()
+        })
+        .child(search_bar)
+        .child(rule(0.5, border))
+        .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
+        .child(rule(0.5, border))
+        .child(footer);
+
+    el()
+        .key("workspace-picker-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key("workspace-picker-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(if dark { 0.48 } else { 0.28 }))
+                .on_press(|s: &mut State| s.close_picker()),
+        )
+        .child(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pt(88.0)
+                .items_center()
+                .child(modal),
+        )
+}
+
 /// OpenCode `widgets::submit_button`: 28x28 rounded-md contrast button inside the composer.
 fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
     let a = if live { 1.0 } else { 0.38 };
@@ -605,15 +977,35 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_press(|s: &mut State| s.create_session())
         .child(icon(&ic::PLUS, 15.0).color(muted));
 
-    let active_ws_label = s
-        .active_workspace
-        .as_deref()
+    let active_ws_name = s
+        .active_workspace_info()
+        .map(|w| w.name.as_str())
+        .or(s.active_workspace.as_deref())
         .unwrap_or("No workspace");
-    let title_center = row()
-        .gap(8.0)
+    let mut title_ws_btn = row()
+        .key("titlebar-ws-picker")
+        .role("button")
+        .h(24.0)
+        .px(6.0)
+        .gap(6.0)
         .center_y()
-        .child(text(s.current_session().title.clone()).font(LABEL).color(fg))
-        .child(text(format!("· {active_ws_label}")).font(LABEL_SM).color(muted));
+        .radius(6.0)
+        .hover(hover_bg)
+        .press(pressed_bg)
+        .on_press(|s: &mut State| s.open_picker());
+    if let Some(ws) = s.active_workspace_info() {
+        title_ws_btn = title_ws_btn.child(workspace_badge(&ws.name, dark));
+    }
+    title_ws_btn = title_ws_btn
+        .child(text(active_ws_name).font(LABEL).color(fg))
+        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted));
+
+    let title_center = row()
+        .gap(6.0)
+        .center_y()
+        .child(title_ws_btn)
+        .child(text("/").font(LABEL_SM).color(muted))
+        .child(text(s.current_session().title.clone()).font(LABEL_SM).color(muted));
 
     let titlebar = WindowTitlebar::from_insets(insets)
         .key("titlebar")
@@ -774,17 +1166,43 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
             }
             if sess.messages.is_empty() {
+                let hero_ws_btn = col()
+                    .key("hero-ws-picker")
+                    .role("button")
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(6.0)
+                    .hover(hover_bg)
+                    .on_press(|s: &mut State| s.open_picker())
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(active_ws_name).font(HERO).color(fg))
+                            .child(icon(&ic::CHEVRON_DOWN, 15.0).color(muted)),
+                    )
+                    .child(rule(1.5, fg.alpha(0.45)));
                 msg_list = msg_list.child(
                     col()
                         .w_full()
-                        .pt(64.0)
-                        .gap(6.0)
+                        .pt(72.0)
+                        .gap(10.0)
                         .items_center()
-                        .child(text("Hermes Desk").font(TITLE).color(fg))
                         .child(
-                            text("Select a mounted workspace and ask anything.")
-                                .font(BODY)
-                                .color(muted),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(text("What should we build in").font(HERO).color(fg))
+                                .child(hero_ws_btn)
+                                .child(text("?").font(HERO).color(fg)),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(text("or press").font(LABEL_SM).color(muted))
+                                .child(kbd_pill("⌘K", surface_raised, border, muted))
+                                .child(text("to switch workspace").font(LABEL_SM).color(muted)),
                         ),
                 );
             }
@@ -811,20 +1229,33 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 String::new()
             };
 
+            let mut composer_ws_btn = row()
+                .key("composer-ws-picker")
+                .role("button")
+                .h(26.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover(hover_bg)
+                .press(pressed_bg)
+                .on_press(|s: &mut State| s.open_picker());
+            if let Some(ws) = s.active_workspace_info() {
+                composer_ws_btn = composer_ws_btn.child(workspace_badge(&ws.name, dark));
+            } else {
+                composer_ws_btn = composer_ws_btn.child(icon(&ic::FOLDER, 13.0).color(muted));
+            }
+            composer_ws_btn = composer_ws_btn
+                .child(text(format!("{active_ws_name}{queue_badge}")).font(LABEL_SM).color(muted))
+                .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
+
             let composer_toolbar = row()
                 .w_full()
                 .px(10.0)
                 .pb(10.0)
                 .center_y()
                 .justify_between()
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .px(6.0)
-                        .child(icon(&ic::FOLDER, 13.0).color(muted))
-                        .child(text(format!("{active_ws_label}{queue_badge}")).font(LABEL_SM).color(muted)),
-                )
+                .child(composer_ws_btn)
                 .child(
                     submit_button(can_send, dark, fg, bg)
                         .on_press(|s: &mut State| s.send_prompt()),
@@ -1066,12 +1497,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     body = body.child(panel_frame);
 
-    col()
+    let root = col()
         .w_full()
         .h_full()
         .fill(bg_deep)
         .child(titlebar)
-        .child(body)
+        .child(body);
+
+    if s.picker_open {
+        el()
+            .w_full()
+            .h_full()
+            .child(root)
+            .child(workspace_picker_modal(
+                s,
+                dark,
+                bg,
+                surface_raised,
+                border,
+                fg,
+                muted,
+                hover_bg,
+                pressed_bg,
+            ))
+    } else {
+        root
+    }
 }
 
 fn main() {
@@ -1120,6 +1571,46 @@ fn main() {
             s.mount_input = TextEdit::new("~/dev/project");
             s.status = "Connected · 1 workspace(s)".to_string();
         }),
+        ("picker", |s: &mut State| {
+            s.dark_override = Some(true);
+            s.workspaces = vec![
+                WorkspaceInfo {
+                    id: "mac-mejiro".to_string(),
+                    name: "Mejiro".to_string(),
+                    host: "MacBook Pro".to_string(),
+                    os: "macos".to_string(),
+                    root: "/Users/nabil/dev/Mejiro".to_string(),
+                    read_only: false,
+                    no_exec: false,
+                    last_seen: 0.0,
+                },
+                WorkspaceInfo {
+                    id: "wsl-sada".to_string(),
+                    name: "sada".to_string(),
+                    host: "WSL".to_string(),
+                    os: "linux".to_string(),
+                    root: "/home/nabil/dev/sada".to_string(),
+                    read_only: false,
+                    no_exec: false,
+                    last_seen: 0.0,
+                },
+                WorkspaceInfo {
+                    id: "mac-hermes-desk".to_string(),
+                    name: "hermes-desk".to_string(),
+                    host: "MacBook Pro".to_string(),
+                    os: "macos".to_string(),
+                    root: "/Users/nabil/dev/hermes-desk".to_string(),
+                    read_only: false,
+                    no_exec: false,
+                    last_seen: 0.0,
+                },
+            ];
+            s.active_workspace = Some("mac-mejiro".to_string());
+            s.sessions = vec![new_session_record(Some("mac-mejiro".to_string()))];
+            s.active_session = 0;
+            s.picker_open = true;
+            s.status = "3 workspaces".to_string();
+        }),
     ];
     spec.setup = Some(|s: &mut State, waker: Waker| {
         if let Ok(mut g) = s.waker.lock() {
@@ -1127,6 +1618,7 @@ fn main() {
         }
         s.refresh_workspaces();
     });
+    spec.on_key = Some(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| s.handle_key(ev));
     spec.poll = Some(|s: &mut State, _, _tx: &mut Tx| s.poll_events());
     let app = App::new(spec);
     #[cfg(target_os = "macos")]
