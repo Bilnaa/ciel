@@ -631,19 +631,23 @@ fn settings_input(
     on_edit: fn(&mut State) -> &mut TextEdit,
 ) -> El {
     row()
-        .w(280.0)
+        .w(320.0)
         .h(32.0)
         .px(10.0)
         .center_y()
         .radius(6.0)
         .fill(bg)
         .border(1.0, border)
+        .clip_x()
         .child(
             text_input(edit, BODY)
                 .key(key)
+                .single_line()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .placeholder(placeholder, muted)
                 .color(fg)
-                .w_full()
                 .on_edit(on_edit),
         )
 }
@@ -826,10 +830,13 @@ fn workspace_picker_modal(
         .child(
             text_input(&s.picker_query, BODY)
                 .key("picker-search")
+                .single_line()
                 .label("Search workspaces")
                 .placeholder("Search projects, host, or path...", muted)
                 .color(fg)
                 .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .on_edit(|s: &mut State| {
                     s.picker_index = 0;
                     &mut s.picker_query
