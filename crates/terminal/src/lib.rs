@@ -13,6 +13,7 @@ mod ffi_fns;
 mod find;
 mod ghostty;
 mod grapheme;
+mod input;
 mod marks;
 mod render_extract;
 mod selection;

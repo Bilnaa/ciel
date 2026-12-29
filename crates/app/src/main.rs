@@ -183,6 +183,151 @@ struct TermSession {
     vt: Arc<Mutex<hermes_desk_terminal::VtCore>>,
 }
 
+/// Key translation from Rune events to `KeyInput`, copied from OpenCode
+/// `features/terminal-surface/src/input.rs` (`map_key_event` / `char_to_ghostty_key`),
+/// with macOS semantics: ⌘ is the logo modifier, Ctrl stays Ctrl.
+fn term_key_input(ev: &KeyEvent) -> Option<hermes_desk_terminal::KeyInput> {
+    use hermes_desk_terminal::{GhosttyKey as G, KeyAction, KeyInput};
+    let m = ev.mods;
+    let ctrl = m.ctrl;
+    let logo = m.cmd;
+    let (key, text, unshifted) = match &ev.key {
+        Key::Enter => (G::Enter, None, Some('\r' as u32)),
+        Key::Backspace => (G::Backspace, None, Some(0x7f)),
+        Key::Delete => (G::Delete, None, None),
+        Key::Tab => (G::Tab, None, Some('\t' as u32)),
+        Key::Escape => (G::Escape, None, Some(0x1b)),
+        Key::Up => (G::ArrowUp, None, None),
+        Key::Down => (G::ArrowDown, None, None),
+        Key::Left => (G::ArrowLeft, None, None),
+        Key::Right => (G::ArrowRight, None, None),
+        Key::Home => (G::Home, None, None),
+        Key::End => (G::End, None, None),
+        Key::PageUp => (G::PageUp, None, None),
+        Key::PageDown => (G::PageDown, None, None),
+        Key::Function(n @ 1..=12) => (TERM_F_KEYS[(n - 1) as usize], None, None),
+        Key::Command(c) => {
+            let (gk, base_cp) = term_char_to_ghostty_key(*c);
+            (gk, None, Some(base_cp))
+        }
+        Key::Text(s) if !s.is_empty() => {
+            let mut chars = s.chars();
+            let first = chars.next()?;
+            if chars.next().is_none() {
+                let folded = if ctrl {
+                    match first {
+                        '\0' => ' ',
+                        '\u{01}'..='\u{1a}' => char::from(first as u8 + 0x60),
+                        _ => first,
+                    }
+                } else {
+                    first
+                };
+                let (gk, base_cp) = term_char_to_ghostty_key(folded);
+                let txt = (!ctrl && !m.alt && !logo).then(|| s.clone());
+                (gk, txt, Some(base_cp))
+            } else {
+                (G::Unidentified, Some(s.clone()), Some(first as u32))
+            }
+        }
+        _ => return None,
+    };
+    Some(KeyInput {
+        key,
+        action: KeyAction::Press,
+        shift: m.shift,
+        ctrl,
+        alt: m.alt,
+        cmd: logo,
+        text,
+        unshifted_codepoint: unshifted,
+    })
+}
+
+const TERM_F_KEYS: [hermes_desk_terminal::GhosttyKey; 12] = [
+    hermes_desk_terminal::GhosttyKey::F1,
+    hermes_desk_terminal::GhosttyKey::F2,
+    hermes_desk_terminal::GhosttyKey::F3,
+    hermes_desk_terminal::GhosttyKey::F4,
+    hermes_desk_terminal::GhosttyKey::F5,
+    hermes_desk_terminal::GhosttyKey::F6,
+    hermes_desk_terminal::GhosttyKey::F7,
+    hermes_desk_terminal::GhosttyKey::F8,
+    hermes_desk_terminal::GhosttyKey::F9,
+    hermes_desk_terminal::GhosttyKey::F10,
+    hermes_desk_terminal::GhosttyKey::F11,
+    hermes_desk_terminal::GhosttyKey::F12,
+];
+const TERM_LETTERS: [hermes_desk_terminal::GhosttyKey; 26] = [
+    hermes_desk_terminal::GhosttyKey::A,
+    hermes_desk_terminal::GhosttyKey::B,
+    hermes_desk_terminal::GhosttyKey::C,
+    hermes_desk_terminal::GhosttyKey::D,
+    hermes_desk_terminal::GhosttyKey::E,
+    hermes_desk_terminal::GhosttyKey::F,
+    hermes_desk_terminal::GhosttyKey::G,
+    hermes_desk_terminal::GhosttyKey::H,
+    hermes_desk_terminal::GhosttyKey::I,
+    hermes_desk_terminal::GhosttyKey::J,
+    hermes_desk_terminal::GhosttyKey::K,
+    hermes_desk_terminal::GhosttyKey::L,
+    hermes_desk_terminal::GhosttyKey::M,
+    hermes_desk_terminal::GhosttyKey::N,
+    hermes_desk_terminal::GhosttyKey::O,
+    hermes_desk_terminal::GhosttyKey::P,
+    hermes_desk_terminal::GhosttyKey::Q,
+    hermes_desk_terminal::GhosttyKey::R,
+    hermes_desk_terminal::GhosttyKey::S,
+    hermes_desk_terminal::GhosttyKey::T,
+    hermes_desk_terminal::GhosttyKey::U,
+    hermes_desk_terminal::GhosttyKey::V,
+    hermes_desk_terminal::GhosttyKey::W,
+    hermes_desk_terminal::GhosttyKey::X,
+    hermes_desk_terminal::GhosttyKey::Y,
+    hermes_desk_terminal::GhosttyKey::Z,
+];
+const TERM_DIGITS: [hermes_desk_terminal::GhosttyKey; 10] = [
+    hermes_desk_terminal::GhosttyKey::Digit0,
+    hermes_desk_terminal::GhosttyKey::Digit1,
+    hermes_desk_terminal::GhosttyKey::Digit2,
+    hermes_desk_terminal::GhosttyKey::Digit3,
+    hermes_desk_terminal::GhosttyKey::Digit4,
+    hermes_desk_terminal::GhosttyKey::Digit5,
+    hermes_desk_terminal::GhosttyKey::Digit6,
+    hermes_desk_terminal::GhosttyKey::Digit7,
+    hermes_desk_terminal::GhosttyKey::Digit8,
+    hermes_desk_terminal::GhosttyKey::Digit9,
+];
+const TERM_SHIFTED_DIGITS: &str = ")!@#$%^&*(";
+
+/// The US-layout key `ch` sits on and that key's unshifted codepoint.
+fn term_char_to_ghostty_key(ch: char) -> (hermes_desk_terminal::GhosttyKey, u32) {
+    use hermes_desk_terminal::GhosttyKey as G;
+    let lower = ch.to_ascii_lowercase();
+    if lower.is_ascii_lowercase() {
+        return (TERM_LETTERS[usize::from(lower as u8 - b'a')], lower as u32);
+    }
+    if let Some(d) = ch.to_digit(10).or_else(|| TERM_SHIFTED_DIGITS.find(ch).map(|i| i as u32)) {
+        return (TERM_DIGITS[d as usize], '0' as u32 + d);
+    }
+    let (gk, base) = match ch {
+        ' ' => (G::Space, ' '),
+        '-' | '_' => (G::Minus, '-'),
+        '=' | '+' => (G::Equal, '='),
+        '[' | '{' => (G::BracketLeft, '['),
+        ']' | '}' => (G::BracketRight, ']'),
+        '\\' | '|' => (G::Backslash, '\\'),
+        ';' | ':' => (G::Semicolon, ';'),
+        '\'' | '"' => (G::Quote, '\''),
+        ',' | '<' => (G::Comma, ','),
+        '.' | '>' => (G::Period, '.'),
+        '/' | '?' => (G::Slash, '/'),
+        '`' | '~' => (G::Backquote, '`'),
+        _ => return (G::Unidentified, ch as u32),
+    };
+    (gk, base as u32)
+}
+
 /// Rows/cols requested for the panel's PTY and VT parser.
 const TERM_ROWS: u16 = 40;
 const TERM_COLS: u16 = 120;
@@ -357,7 +502,41 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot) -> El {
         .collect();
     let cell_w = m.cell_w;
     let cell_h = m.cell_h;
-    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows).w_full().on_drag(
+    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows).w_full().focusable(true).on_key(
+        |s: &mut State, ev: &KeyEvent, tx: &mut Tx| -> bool {
+            let Some(sess) = s.term_session.clone() else { return false };
+            // ⌘-chords belong to the app except ⌘C on a selection, which copies like OpenCode's
+            // `Bind::CopySelection`.
+            if ev.mods.cmd && !ev.mods.ctrl {
+                if let Key::Command('c') = ev.key {
+                    let text = match sess.vt.lock() {
+                        Ok(core) => core.selected_text(),
+                        Err(_) => None,
+                    };
+                    if let Some(t) = text {
+                        if !t.is_empty() {
+                            tx.copy(t);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            let Some(ki) = term_key_input(ev) else { return false };
+            let bytes = match sess.vt.lock() {
+                Ok(mut core) => core.encode_key(&ki),
+                Err(_) => return false,
+            };
+            if !bytes.is_empty() {
+                use std::io::Write;
+                if let Ok(mut w) = sess.writer.lock() {
+                    let _ = w.write_all(&bytes);
+                    let _ = w.flush();
+                }
+            }
+            true
+        },
+    ).on_drag(
         move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let Some(sess) = s.term_session.clone() else { return };
             let Some(dims) = s.term_screen.as_ref().map(|sc| (sc.cols, sc.rows)) else { return };
@@ -771,6 +950,7 @@ impl State {
                 if self.term_cwd.is_none() {
                     self.term_cwd = r.or_else(|| std::env::var("HOME").ok());
                 }
+                self.ensure_term_session();
             }
             (_, None) => {
                 self.panel_body = "Workspace not available on this machine.".to_string();
@@ -809,35 +989,45 @@ impl State {
         self.side_panel = Some(panel);
     }
 
+    /// One PTY per panel: opened as soon as the Terminal panel shows, so clicks and keys land
+    /// in a running shell without typing a first command.
+    fn ensure_term_session(&mut self) -> bool {
+        if self.term_session.is_some() {
+            return true;
+        }
+        let cwd = self
+            .term_cwd
+            .clone()
+            .or_else(|| self.local_root())
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_else(|| ".".to_string());
+        match spawn_term_session(
+            &cwd,
+            self.dark_override.unwrap_or(true),
+            self.tx.clone(),
+            self.waker.clone(),
+        ) {
+            Ok(sess) => {
+                self.term_session = Some(Arc::new(sess));
+                self.term_output.clear();
+                self.term_screen = None;
+                true
+            }
+            Err(e) => {
+                self.term_output.push_str(&format!("Cannot start shell: {e}\n"));
+                false
+            }
+        }
+    }
+
     fn run_term_cmd(&mut self) {
         let cmd = self.term_input.text.clone();
         if cmd.trim().is_empty() {
             return;
         }
         self.term_input = TextEdit::new("");
-        if self.term_session.is_none() {
-            let cwd = self
-                .term_cwd
-                .clone()
-                .or_else(|| self.local_root())
-                .or_else(|| std::env::var("HOME").ok())
-                .unwrap_or_else(|| ".".to_string());
-            match spawn_term_session(
-                &cwd,
-                self.dark_override.unwrap_or(true),
-                self.tx.clone(),
-                self.waker.clone(),
-            ) {
-                Ok(sess) => {
-                    self.term_session = Some(Arc::new(sess));
-                    self.term_output.clear();
-                    self.term_screen = None;
-                }
-                Err(e) => {
-                    self.term_output.push_str(&format!("Cannot start shell: {e}\n"));
-                    return;
-                }
-            }
+        if !self.ensure_term_session() {
+            return;
         }
         if let Some(sess) = self.term_session.as_ref() {
             let line = format!("{cmd}\n");
