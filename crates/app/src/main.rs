@@ -1637,7 +1637,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or("No workspace");
 
     // OpenCode titlebar tab strip: [project badge] Session Title pills + '+' button
-    let mut tab_strip = row().key("titlebar-tabs").gap(4.0).center_y();
+    let mut tab_strip = row().key("hd-session-tabs").gap(4.0).center_y();
     for (idx, sess) in s.sessions.iter().take(6).enumerate() {
         let is_active = idx == s.active_session && s.tab == Tab::Chat;
         let ws_info = sess
