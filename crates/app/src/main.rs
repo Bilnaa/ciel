@@ -6,11 +6,28 @@ use std::sync::{Arc, Mutex};
 use hermes_desk_core::client::{run_mount_loop, HubClient};
 use hermes_desk_core::config::Config;
 use hermes_desk_core::executor::Executor;
-use hermes_desk_core::protocol::{CallRequest, ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
-use rune::tok::type_;
-use rune::{App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text, text_input};
+use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
+use rune::{
+    App, AppSpec, Color, Cx, El, Icon, ScrollSpec, Shadow, TextEdit, TextStyle, Tx, Waker,
+    col, el, icon, row, spacer, text, text_input,
+};
+use rune_kit::shell::WindowTitlebar;
+use rune_kit::Markdown;
+use rune_theme_opencode::icons as ic;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+
+// OpenCode (Rune) typography & layout constants (opencode-ui/src/widgets.rs, session-view/src/composer/mod.rs, shell/view/sidebar.rs)
+const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
+const LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
+const LABEL_SM: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.02);
+const TITLE: TextStyle = TextStyle::new(16.0, 560.0).lh(22.0).tracking(-0.04);
+const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
+
+const SIDEBAR_W: f32 = 240.0;
+const DOCK_MAX_W: f32 = 720.0;
+const COMPOSER_RADIUS: f32 = 10.0;
+const TITLEBAR_H: f32 = 36.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -44,7 +61,6 @@ struct PersistedState {
 enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
-    DiffLoaded(Result<String, String>),
     ChatDelta(String),
     ChatDone(Option<String>),
     ChatError(String),
@@ -53,8 +69,7 @@ enum UiEvent {
 struct State {
     tab: Tab,
     dark_override: Option<bool>,
-    show_diff: bool,
-    show_palette: bool,
+    sidebar_open: bool,
     server_input: TextEdit,
     token_input: TextEdit,
     mount_input: TextEdit,
@@ -66,7 +81,6 @@ struct State {
     sessions: Vec<SessionRecord>,
     active_session: usize,
     prompt_queue: VecDeque<String>,
-    diff_text: String,
     streaming: bool,
     status: String,
     rx: Receiver<UiEvent>,
@@ -119,8 +133,7 @@ impl State {
         Self {
             tab: Tab::Chat,
             dark_override: saved.dark_override,
-            show_diff: false,
-            show_palette: false,
+            sidebar_open: true,
             server_input: TextEdit::new(&cfg.server_url),
             token_input: TextEdit::new(&cfg.token),
             mount_input: TextEdit::new("."),
@@ -132,7 +145,6 @@ impl State {
             sessions,
             active_session,
             prompt_queue: VecDeque::new(),
-            diff_text: String::new(),
             streaming: false,
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
@@ -183,8 +195,7 @@ impl State {
         self.sessions.insert(0, rec);
         self.active_session = 0;
         self.tab = Tab::Chat;
-        self.show_palette = false;
-        self.status = "New session".to_string();
+        self.status = "Ready".to_string();
         self.persist();
     }
 
@@ -193,52 +204,12 @@ impl State {
             self.status = "Missing server URL".to_string();
             return;
         };
-        self.status = "Syncing workspaces...".to_string();
+        self.status = "Syncing...".to_string();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
             let res = client.list_workspaces().await.map_err(|e| e.to_string());
             let _ = tx.send(UiEvent::Workspaces(res));
-            if let Ok(g) = waker.lock() {
-                if let Some(w) = g.as_ref() {
-                    w();
-                }
-            }
-        });
-    }
-
-    fn refresh_diff(&mut self) {
-        let Some(client) = self.client() else {
-            return;
-        };
-        let Some(wid) = self.active_workspace.clone() else {
-            self.diff_text = "No active workspace selected.".to_string();
-            return;
-        };
-        self.status = "Loading git diff...".to_string();
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        self.rt.spawn(async move {
-            let res = client
-                .call_workspace(
-                    &wid,
-                    &CallRequest {
-                        op: "git_diff".to_string(),
-                        args: serde_json::json!({}),
-                        timeout: 30,
-                    },
-                )
-                .await
-                .map(|v| {
-                    let diff = v.get("diff").and_then(|d| d.as_str()).unwrap_or("").to_string();
-                    if diff.trim().is_empty() {
-                        "Working tree clean (no uncommitted diff).".to_string()
-                    } else {
-                        diff
-                    }
-                })
-                .map_err(|e| e.to_string());
-            let _ = tx.send(UiEvent::DiffLoaded(res));
             if let Ok(g) = waker.lock() {
                 if let Some(w) = g.as_ref() {
                     w();
@@ -323,7 +294,7 @@ impl State {
         self.prompt_input = TextEdit::new("");
         if self.streaming {
             self.prompt_queue.push_back(prompt);
-            self.status = format!("Queued ({} waiting)", self.prompt_queue.len());
+            self.status = format!("Queued ({})", self.prompt_queue.len());
             return;
         }
         self.dispatch_prompt(prompt);
@@ -385,8 +356,12 @@ impl State {
                 })
                 .await;
             match res {
-                Ok(sid) => { let _ = tx.send(UiEvent::ChatDone(sid)); }
-                Err(e) => { let _ = tx.send(UiEvent::ChatError(e.to_string())); }
+                Ok(sid) => {
+                    let _ = tx.send(UiEvent::ChatDone(sid));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::ChatError(e.to_string()));
+                }
             }
             if let Ok(g) = waker.lock() {
                 if let Some(w) = g.as_ref() {
@@ -418,7 +393,7 @@ impl State {
                     if self.active_workspace.is_none() {
                         self.active_workspace = list.first().map(|w| w.id.clone());
                     }
-                    self.status = format!("{} workspace(s) online", list.len());
+                    self.status = format!("{} workspace(s)", list.len());
                     self.workspaces = list;
                 }
                 UiEvent::Workspaces(Err(e)) => {
@@ -435,14 +410,6 @@ impl State {
                 UiEvent::Mounted(Err(e)) => {
                     self.status = format!("Mount error: {e}");
                 }
-                UiEvent::DiffLoaded(Ok(diff)) => {
-                    self.diff_text = diff;
-                    self.status = "Diff updated".to_string();
-                }
-                UiEvent::DiffLoaded(Err(e)) => {
-                    self.diff_text = format!("Diff error: {e}");
-                    self.status = "Diff failed".to_string();
-                }
                 UiEvent::ChatDelta(chunk) => {
                     if let Some(last) = self.current_session_mut().messages.last_mut() {
                         last.content.push_str(&chunk);
@@ -458,9 +425,6 @@ impl State {
                         self.dispatch_prompt(next);
                     } else {
                         self.status = "Ready".to_string();
-                        if self.show_diff {
-                            self.refresh_diff();
-                        }
                     }
                 }
                 UiEvent::ChatError(err) => {
@@ -479,55 +443,55 @@ impl State {
     }
 }
 
-fn render_message_body(content: &str, text_color: Color, muted: Color, code_bg: Color, border: Color) -> El {
-    let mut container = col().w_full().gap(6.0);
-    let mut in_code = false;
-    let mut buf = String::new();
+/// OpenCode `sidebar::action_row`: 28pt row, `px(8.0)`, `gap(8.0)`, `radius(6.0)`, icon + label.
+fn action_row(
+    key: &str,
+    glyph: &'static Icon,
+    label: &str,
+    selected: bool,
+    fg: Color,
+    muted: Color,
+    hover_bg: Color,
+    pressed_bg: Color,
+) -> El {
+    let ink = if selected { fg } else { muted };
+    let r = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .w_full()
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .hover(if selected { Color::TRANSPARENT } else { hover_bg })
+        .press(if selected { Color::TRANSPARENT } else { pressed_bg })
+        .child(icon(glyph, 15.0).color(ink))
+        .child(text(label).font(LABEL).color(ink));
+    if selected { r.fill(pressed_bg) } else { r }
+}
 
-    let flush_text = |container: El, text_buf: &mut String| -> El {
-        if text_buf.trim().is_empty() {
-            text_buf.clear();
-            return container;
-        }
-        let out = container.child(text(text_buf.trim_end().to_string()).font(type_::BODY).color(text_color).w_full());
-        text_buf.clear();
-        out
+/// OpenCode `widgets::submit_button`: 28x28 rounded-md contrast button inside the composer.
+fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
+    let a = if live { 1.0 } else { 0.38 };
+    let fill = fg.alpha(a);
+    let ink = bg.alpha(if live { 1.0 } else { 0.7 });
+    let shadow = Shadow {
+        y: 1.0,
+        blur: 2.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(if dark { 0.35 * a } else { 0.15 * a }),
+        ..Shadow::default()
     };
-
-    let flush_code = |container: El, code_buf: &mut String| -> El {
-        let block = col()
-            .w_full()
-            .padding(10.0)
-            .radius(6.0)
-            .fill(code_bg)
-            .border(1.0, border)
-            .child(text(code_buf.trim_end().to_string()).font(type_::LABEL).color(muted).w_full());
-        code_buf.clear();
-        container.child(block)
-    };
-
-    for line in content.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_code {
-                container = flush_code(container, &mut buf);
-                in_code = false;
-            } else {
-                container = flush_text(container, &mut buf);
-                in_code = true;
-            }
-        } else {
-            buf.push_str(line);
-            buf.push('\n');
-        }
-    }
-    if !buf.is_empty() {
-        container = if in_code {
-            flush_code(container, &mut buf)
-        } else {
-            flush_text(container, &mut buf)
-        };
-    }
-    container
+    el().key("submit")
+        .role("button")
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .fill(fill)
+        .box_shadow(shadow)
+        .child(icon(&ic::ARROW_UP, 15.0).color(ink))
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -535,394 +499,427 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(dark);
     let brand = rune_theme_opencode::brand(dark);
     let bg = k.c.bg_base;
-    let sidebar_bg = k.c.bg_deep;
-    let card_bg = k.c.surface_raised;
+    let bg_deep = k.c.bg_deep;
+    let surface_raised = k.c.surface_raised;
     let border = k.c.border_base;
     let fg = k.c.text_base;
     let muted = k.c.text_muted;
-    let green = rune_theme_opencode::scale("apple", dark, 9);
-    let red = rune_theme_opencode::scale("ember", dark, 9);
+    let hover_bg = fg.alpha(0.06);
+    let pressed_bg = fg.alpha(0.10);
 
-    // Sidebar: Workspaces
-    let mut ws_list = col().key("ws-list").gap(4.0).w_full();
+    // Top WindowTitlebar (directly from rune_kit::shell::WindowTitlebar + OpenCode's chrome_insets)
+    let insets = cx.chrome_insets();
+    let sidebar_btn = el()
+        .key("toggle-sidebar")
+        .role("button")
+        .size(26.0, 26.0)
+        .radius(6.0)
+        .center()
+        .hover(hover_bg)
+        .press(pressed_bg)
+        .on_press(|s: &mut State| s.sidebar_open = !s.sidebar_open)
+        .child(icon(&ic::SIDEBAR, 16.0).color(muted));
+
+    let new_btn = el()
+        .key("titlebar-new")
+        .role("button")
+        .size(26.0, 26.0)
+        .radius(6.0)
+        .center()
+        .hover(hover_bg)
+        .press(pressed_bg)
+        .on_press(|s: &mut State| s.create_session())
+        .child(icon(&ic::PLUS, 15.0).color(muted));
+
+    let active_ws_label = s
+        .active_workspace
+        .as_deref()
+        .unwrap_or("No workspace");
+    let title_center = row()
+        .gap(8.0)
+        .center_y()
+        .child(text(s.current_session().title.clone()).font(LABEL).color(fg))
+        .child(text(format!("· {active_ws_label}")).font(LABEL_SM).color(muted));
+
+    let titlebar = WindowTitlebar::from_insets(insets)
+        .key("titlebar")
+        .height(TITLEBAR_H)
+        .top_padding(if cfg!(target_os = "macos") { 4.0 } else { 0.0 })
+        .leading_padding(if cfg!(target_os = "macos") { 10.0 } else { 12.0 })
+        .fill(bg_deep)
+        .leading(sidebar_btn)
+        .leading(new_btn)
+        .center(title_center)
+        .trailing(text(s.status.clone()).font(LABEL_SM).color(muted))
+        .build(k);
+
+    // Sidebar (OpenCode 240pt vertical sidebar, clean inset padding, no theme button clutter)
+    let mut ws_list = col().key("ws-list").gap(2.0).w_full();
     for ws in &s.workspaces {
         let id = ws.id.clone();
         let selected = s.active_workspace.as_deref() == Some(ws.id.as_str());
-        let item = col()
-            .key(format!("ws-{}", ws.id))
-            .w_full()
-            .px(10.0)
-            .py(7.0)
-            .radius(6.0)
-            .fill(if selected { brand.alpha(0.16) } else { bg.alpha(0.0) })
-            .border(1.0, if selected { brand.alpha(0.45) } else { border.alpha(0.0) })
-            .on_press(move |s: &mut State| {
-                s.active_workspace = Some(id.clone());
-                s.tab = Tab::Chat;
-                if s.show_diff {
-                    s.refresh_diff();
-                }
-            })
-            .child(text(ws.name.clone()).font(type_::LABEL).color(fg))
-            .child(text(format!("{} · {}", ws.host, ws.os)).font(type_::LABEL).color(muted));
+        let item = action_row(
+            &format!("ws-{}", ws.id),
+            &ic::FOLDER,
+            &ws.name,
+            selected,
+            fg,
+            muted,
+            hover_bg,
+            pressed_bg,
+        )
+        .on_press(move |s: &mut State| {
+            s.active_workspace = Some(id.clone());
+            s.tab = Tab::Chat;
+        });
         ws_list = ws_list.child(item);
     }
     if s.workspaces.is_empty() {
-        ws_list = ws_list.child(text("No workspaces online").font(type_::LABEL).color(muted));
+        ws_list = ws_list.child(el().px(8.0).py(4.0).child(text("No workspaces").font(LABEL_SM).color(muted)));
     }
 
-    // Sidebar: Sessions
-    let mut sess_list = col().key("sess-list").gap(3.0).w_full();
+    let mut sess_list = col().key("sess-list").gap(2.0).w_full();
     for (idx, sess) in s.sessions.iter().enumerate() {
         let selected = idx == s.active_session && s.tab == Tab::Chat;
-        let item = el()
+        let item = row()
             .key(format!("sess-{}", sess.key))
+            .role("button")
+            .h(28.0)
             .w_full()
-            .px(10.0)
-            .py(6.0)
+            .px(8.0)
+            .center_y()
             .radius(6.0)
-            .fill(if selected { card_bg } else { bg.alpha(0.0) })
+            .fill(if selected { pressed_bg } else { Color::TRANSPARENT })
+            .hover(if selected { Color::TRANSPARENT } else { hover_bg })
             .on_press(move |s: &mut State| {
                 s.active_session = idx;
                 s.tab = Tab::Chat;
             })
-            .child(text(sess.title.clone()).font(type_::LABEL).color(if selected { fg } else { muted }));
+            .child(text(sess.title.clone()).font(LABEL).color(if selected { fg } else { muted }));
         sess_list = sess_list.child(item);
     }
 
     let sidebar = col()
         .key("sidebar")
-        .w(250.0)
+        .w(SIDEBAR_W)
         .h_full()
-        .padding(14.0)
-        .gap(12.0)
-        .fill(sidebar_bg)
-        .border(1.0, border)
+        .pl(11.0)
+        .pr(6.0)
+        .pt(8.0)
+        .pb(10.0)
+        .gap(10.0)
+        .fill(bg_deep)
         .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(text("Hermes Desk").font(type_::TITLE).color(fg))
-                .child(
-                    el().key("btn-new-sess")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(brand.alpha(0.18))
-                        .on_press(|s: &mut State| s.create_session())
-                        .child(text("+ New").font(type_::LABEL).color(brand)),
-                ),
+            action_row(
+                "btn-new-sess",
+                &ic::PLUS,
+                "New session",
+                false,
+                fg,
+                muted,
+                hover_bg,
+                pressed_bg,
+            )
+            .on_press(|s: &mut State| s.create_session()),
         )
         .child(
             row()
                 .w_full()
+                .px(8.0)
                 .justify_between()
                 .center_y()
-                .child(text("WORKSPACES").font(type_::LABEL).color(muted))
+                .child(text("Workspaces").font(LABEL_SM).color(muted))
                 .child(
-                    text("Sync")
-                        .key("refresh-ws")
-                        .font(type_::LABEL)
-                        .color(brand)
-                        .on_press(|s: &mut State| s.refresh_workspaces()),
+                    el().key("refresh-ws")
+                        .role("button")
+                        .size(22.0, 22.0)
+                        .radius(5.0)
+                        .center()
+                        .hover(hover_bg)
+                        .on_press(|s: &mut State| s.refresh_workspaces())
+                        .child(icon(&ic::REFRESH, 13.0).color(muted)),
                 ),
         )
         .child(ws_list)
-        .child(text("SESSIONS").font(type_::LABEL).color(muted))
-        .child(sess_list.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).shrink().min_h(0.0))
+        .child(el().px(8.0).child(text("Sessions").font(LABEL_SM).color(muted)))
         .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    el().key("nav-settings")
-                        .grow(1.0)
-                        .h(32.0)
-                        .center()
-                        .radius(6.0)
-                        .fill(if s.tab == Tab::Settings { brand.alpha(0.2) } else { card_bg })
-                        .border(1.0, border)
-                        .on_press(|s: &mut State| {
-                            s.tab = if s.tab == Tab::Settings { Tab::Chat } else { Tab::Settings };
-                        })
-                        .child(text("Settings").font(type_::LABEL).color(fg)),
-                )
-                .child(
-                    el().key("toggle-theme")
-                        .px(10.0)
-                        .h(32.0)
-                        .center()
-                        .radius(6.0)
-                        .fill(card_bg)
-                        .border(1.0, border)
-                        .on_press(move |s: &mut State| {
-                            s.dark_override = Some(!dark);
-                            s.persist();
-                        })
-                        .child(text(if dark { "Light" } else { "Dark" }).font(type_::LABEL).color(muted)),
-                ),
+            sess_list
+                .scroll(ScrollSpec { stick_bottom: false })
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0),
+        )
+        .child(
+            action_row(
+                "nav-settings",
+                &ic::SETTINGS_GEAR,
+                "Settings",
+                s.tab == Tab::Settings,
+                fg,
+                muted,
+                hover_bg,
+                pressed_bg,
+            )
+            .on_press(|s: &mut State| {
+                s.tab = if s.tab == Tab::Settings { Tab::Chat } else { Tab::Settings };
+            }),
         );
 
-    let main_pane = match s.tab {
+    // Main panel (rounded inset card over bg_deep, matching OpenCode Desktop's panel frame)
+    let main_content = match s.tab {
         Tab::Chat => {
-            let active_label = s.active_workspace.as_deref().unwrap_or("No workspace selected");
-            let header = row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .pb(10.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(text(active_label).font(type_::LABEL).color(fg))
-                        .child(text(format!("· {}", s.status)).font(type_::LABEL).color(muted)),
-                )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .child(
-                            el().key("toggle-diff")
-                                .px(10.0)
-                                .py(5.0)
-                                .radius(5.0)
-                                .fill(if s.show_diff { brand.alpha(0.2) } else { card_bg })
-                                .border(1.0, border)
-                                .on_press(|s: &mut State| {
-                                    s.show_diff = !s.show_diff;
-                                    if s.show_diff {
-                                        s.refresh_diff();
-                                    }
-                                })
-                                .child(text("Diff").font(type_::LABEL).color(if s.show_diff { brand } else { fg })),
-                        )
-                        .child(
-                            el().key("open-palette")
-                                .px(10.0)
-                                .py(5.0)
-                                .radius(5.0)
-                                .fill(card_bg)
-                                .border(1.0, border)
-                                .on_press(|s: &mut State| s.show_palette = !s.show_palette)
-                                .child(text("Cmd+K").font(type_::LABEL).color(muted)),
-                        ),
-                );
-
-            let mut msg_list = col().key("messages").w_full().gap(10.0);
+            let mut msg_list = col().key("messages").w_full().max_w(DOCK_MAX_W).gap(16.0).py(20.0);
             let sess = s.current_session();
-            for m in &sess.messages {
+            let last_idx = sess.messages.len().saturating_sub(1);
+            for (i, m) in sess.messages.iter().enumerate() {
                 let is_user = m.role == "You";
-                let bubble = col()
-                    .key(format!("msg-{}-{}", sess.key, m.id))
-                    .w_full()
-                    .padding(12.0)
-                    .gap(6.0)
-                    .radius(8.0)
-                    .fill(if is_user { brand.alpha(0.10) } else { card_bg })
-                    .border(1.0, if is_user { brand.alpha(0.30) } else { border })
-                    .child(text(m.role.clone()).font(type_::LABEL).color(if is_user { brand } else { muted }))
-                    .child(render_message_body(&m.content, fg, muted, sidebar_bg, border));
-                msg_list = msg_list.child(bubble);
+                if is_user {
+                    let bubble = col()
+                        .key(format!("msg-{}-{}", sess.key, m.id))
+                        .w_full()
+                        .px(14.0)
+                        .py(10.0)
+                        .radius(8.0)
+                        .fill(surface_raised)
+                        .border(1.0, border)
+                        .child(text(m.content.clone()).font(BODY).color(fg).w_full());
+                    msg_list = msg_list.child(bubble);
+                } else {
+                    let is_streaming = s.streaming && i == last_idx;
+                    let md = Markdown::new(m.content.clone())
+                        .key(format!("md-{}-{}", sess.key, m.id))
+                        .streaming(is_streaming)
+                        .selectable(true)
+                        .build(k);
+                    let block = col()
+                        .key(format!("msg-{}-{}", sess.key, m.id))
+                        .w_full()
+                        .px(4.0)
+                        .child(md);
+                    msg_list = msg_list.child(block);
+                }
             }
             if sess.messages.is_empty() {
                 msg_list = msg_list.child(
                     col()
                         .w_full()
-                        .padding(24.0)
+                        .pt(64.0)
                         .gap(6.0)
-                        .radius(8.0)
-                        .fill(card_bg)
-                        .border(1.0, border)
-                        .child(text("Ready to work remotely").font(type_::TITLE).color(fg))
+                        .items_center()
+                        .child(text("Hermes Desk").font(TITLE).color(fg))
                         .child(
-                            text("Select a mounted workspace in the sidebar and send a prompt.")
-                                .font(type_::BODY)
+                            text("Select a mounted workspace and ask anything.")
+                                .font(BODY)
                                 .color(muted),
                         ),
                 );
             }
 
-            let input = text_input(&s.prompt_input, type_::BODY)
+            // OpenCode unified composer card (session-view/src/composer/view.rs)
+            let can_send = !s.prompt_input.text.trim().is_empty();
+            let prompt_field = text_input(&s.prompt_input, PROMPT)
                 .key("prompt")
                 .label("Message")
-                .placeholder("Ask Hermes...", muted)
+                .placeholder("Ask anything...", muted)
                 .color(fg)
-                .grow(1.0)
-                .h(44.0)
-                .padding(10.0)
-                .radius(8.0)
-                .fill(card_bg)
-                .border(1.0, border)
+                .w_full()
+                .min_h(44.0)
+                .pl(16.0)
+                .pr(16.0)
+                .pt(14.0)
+                .pb(8.0)
                 .on_edit(|s: &mut State| &mut s.prompt_input)
                 .on_submit(|s: &mut State, _| s.send_prompt());
-            let send_label = if s.streaming {
-                if s.prompt_queue.is_empty() {
-                    "Queue".to_string()
-                } else {
-                    format!("Queue ({})", s.prompt_queue.len())
-                }
-            } else {
-                "Send".to_string()
-            };
-            let send_btn = el()
-                .key("send")
-                .h(44.0)
-                .px(18.0)
-                .center()
-                .radius(8.0)
-                .fill(brand)
-                .on_press(|s: &mut State| s.send_prompt())
-                .child(text(send_label).font(type_::LABEL).color(bg));
 
-            let chat_col = col()
+            let queue_badge = if !s.prompt_queue.is_empty() {
+                format!(" · {} queued", s.prompt_queue.len())
+            } else {
+                String::new()
+            };
+
+            let composer_toolbar = row()
+                .w_full()
+                .px(10.0)
+                .pb(10.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .px(6.0)
+                        .child(icon(&ic::FOLDER, 13.0).color(muted))
+                        .child(text(format!("{active_ws_label}{queue_badge}")).font(LABEL_SM).color(muted)),
+                )
+                .child(
+                    submit_button(can_send, dark, fg, bg)
+                        .on_press(|s: &mut State| s.send_prompt()),
+                );
+
+            let composer_card = col()
+                .key("composer")
+                .w_full()
+                .max_w(DOCK_MAX_W)
+                .radius(COMPOSER_RADIUS)
+                .fill(surface_raised)
+                .border(1.0, border)
+                .child(prompt_field)
+                .child(composer_toolbar);
+
+            let timeline = col()
+                .w_full()
+                .items_center()
+                .px(20.0)
+                .child(msg_list);
+
+            col()
                 .grow(1.0)
                 .h_full()
-                .padding(16.0)
-                .gap(10.0)
-                .child(header)
                 .child(
-                    msg_list
+                    timeline
                         .scroll(ScrollSpec::stick_bottom())
                         .grow(1.0)
                         .shrink()
                         .min_h(0.0),
                 )
-                .child(row().w_full().gap(8.0).child(input).child(send_btn));
-
-            if s.show_diff {
-                let mut diff_lines = col().key("diff-lines").w_full().gap(2.0);
-                for (i, line) in s.diff_text.lines().take(200).enumerate() {
-                    let line_color = if line.starts_with('+') && !line.starts_with("+++") {
-                        green
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        red
-                    } else if line.starts_with("@@") {
-                        brand
-                    } else {
-                        muted
-                    };
-                    diff_lines = diff_lines.child(
-                        text(line.to_string())
-                            .key(format!("dl-{i}"))
-                            .font(type_::LABEL)
-                            .color(line_color),
-                    );
-                }
-                let diff_pane = col()
-                    .key("diff-pane")
-                    .w(360.0)
-                    .h_full()
-                    .padding(14.0)
-                    .gap(10.0)
-                    .fill(sidebar_bg)
-                    .border(1.0, border)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .child(text("CHANGES (GIT DIFF)").font(type_::LABEL).color(fg))
-                            .child(
-                                text("Refresh")
-                                    .key("refresh-diff")
-                                    .font(type_::LABEL)
-                                    .color(brand)
-                                    .on_press(|s: &mut State| s.refresh_diff()),
-                            ),
-                    )
-                    .child(
-                        diff_lines
-                            .scroll(ScrollSpec { stick_bottom: false })
-                            .grow(1.0)
-                            .shrink()
-                            .min_h(0.0),
-                    );
-                row().grow(1.0).h_full().child(chat_col).child(diff_pane)
-            } else {
-                chat_col
-            }
+                .child(
+                    col()
+                        .w_full()
+                        .items_center()
+                        .px(16.0)
+                        .pb(14.0)
+                        .pt(6.0)
+                        .child(composer_card),
+                )
         }
         Tab::Settings => col()
             .grow(1.0)
             .h_full()
-            .padding(24.0)
-            .gap(14.0)
-            .child(text("Connection & Local Mount").font(type_::TITLE).color(fg))
-            .child(text("Hub URL").font(type_::LABEL).color(muted))
+            .items_center()
+            .px(24.0)
+            .py(28.0)
             .child(
-                text_input(&s.server_input, type_::BODY)
-                    .key("server-url")
-                    .label("Hub URL")
-                    .placeholder("https://hub.example.com:7792", muted)
-                    .color(fg)
+                col()
                     .w_full()
-                    .h(40.0)
-                    .padding(10.0)
-                    .radius(6.0)
-                    .fill(card_bg)
-                    .border(1.0, border)
-                    .on_edit(|s: &mut State| &mut s.server_input),
-            )
-            .child(text("Auth Token").font(type_::LABEL).color(muted))
-            .child(
-                text_input(&s.token_input, type_::BODY)
-                    .key("token")
-                    .label("Auth Token")
-                    .placeholder("Bearer token", muted)
-                    .color(fg)
-                    .w_full()
-                    .h(40.0)
-                    .padding(10.0)
-                    .radius(6.0)
-                    .fill(card_bg)
-                    .border(1.0, border)
-                    .on_edit(|s: &mut State| &mut s.token_input),
-            )
-            .child(text("Local Folder to Mount").font(type_::LABEL).color(muted))
-            .child(
-                text_input(&s.mount_input, type_::BODY)
-                    .key("mount-path")
-                    .label("Local Folder")
-                    .placeholder("./project", muted)
-                    .color(fg)
-                    .w_full()
-                    .h(40.0)
-                    .padding(10.0)
-                    .radius(6.0)
-                    .fill(card_bg)
-                    .border(1.0, border)
-                    .on_edit(|s: &mut State| &mut s.mount_input),
-            )
-            .child(
-                row()
-                    .gap(10.0)
+                    .max_w(560.0)
+                    .gap(14.0)
+                    .child(text("Settings").font(TITLE).color(fg))
+                    .child(text("Hub URL").font(LABEL_SM).color(muted))
                     .child(
-                        el().key("save-settings")
+                        text_input(&s.server_input, BODY)
+                            .key("server-url")
+                            .label("Hub URL")
+                            .placeholder("https://hub.example.com:7792", muted)
+                            .color(fg)
+                            .w_full()
                             .h(38.0)
-                            .px(16.0)
-                            .center()
+                            .px(12.0)
                             .radius(6.0)
-                            .fill(brand)
-                            .on_press(|s: &mut State| s.save_settings())
-                            .child(text("Save & Connect").font(type_::LABEL).color(bg)),
+                            .fill(surface_raised)
+                            .border(1.0, border)
+                            .on_edit(|s: &mut State| &mut s.server_input),
+                    )
+                    .child(text("Auth Token").font(LABEL_SM).color(muted))
+                    .child(
+                        text_input(&s.token_input, BODY)
+                            .key("token")
+                            .label("Auth Token")
+                            .placeholder("Bearer token", muted)
+                            .color(fg)
+                            .w_full()
+                            .h(38.0)
+                            .px(12.0)
+                            .radius(6.0)
+                            .fill(surface_raised)
+                            .border(1.0, border)
+                            .on_edit(|s: &mut State| &mut s.token_input),
+                    )
+                    .child(text("Local Folder to Mount").font(LABEL_SM).color(muted))
+                    .child(
+                        text_input(&s.mount_input, BODY)
+                            .key("mount-path")
+                            .label("Local Folder")
+                            .placeholder("./project", muted)
+                            .color(fg)
+                            .w_full()
+                            .h(38.0)
+                            .px(12.0)
+                            .radius(6.0)
+                            .fill(surface_raised)
+                            .border(1.0, border)
+                            .on_edit(|s: &mut State| &mut s.mount_input),
                     )
                     .child(
-                        el().key("mount-now")
-                            .h(38.0)
-                            .px(16.0)
-                            .center()
-                            .radius(6.0)
-                            .fill(card_bg)
-                            .border(1.0, border)
-                            .on_press(|s: &mut State| s.mount_local())
-                            .child(text("Mount Local Folder").font(type_::LABEL).color(fg)),
-                    ),
-            )
-            .child(text(s.status.clone()).font(type_::LABEL).color(muted)),
+                        row()
+                            .gap(8.0)
+                            .child(
+                                el().key("save-settings")
+                                    .h(32.0)
+                                    .px(14.0)
+                                    .center()
+                                    .radius(6.0)
+                                    .fill(brand)
+                                    .on_press(|s: &mut State| s.save_settings())
+                                    .child(text("Save & Connect").font(LABEL).color(bg)),
+                            )
+                            .child(
+                                el().key("mount-now")
+                                    .h(32.0)
+                                    .px(14.0)
+                                    .center()
+                                    .radius(6.0)
+                                    .fill(surface_raised)
+                                    .border(1.0, border)
+                                    .on_press(|s: &mut State| s.mount_local())
+                                    .child(text("Mount Folder").font(LABEL).color(fg)),
+                            )
+                            .child(spacer())
+                            .child(
+                                el().key("toggle-theme")
+                                    .h(32.0)
+                                    .px(12.0)
+                                    .center()
+                                    .radius(6.0)
+                                    .fill(surface_raised)
+                                    .border(1.0, border)
+                                    .on_press(move |s: &mut State| {
+                                        s.dark_override = Some(!dark);
+                                        s.persist();
+                                    })
+                                    .child(
+                                        text(if dark { "Theme: Dark" } else { "Theme: Light" })
+                                            .font(LABEL_SM)
+                                            .color(muted),
+                                    ),
+                            ),
+                    )
+                    .child(text(s.status.clone()).font(LABEL_SM).color(muted)),
+            ),
     };
 
-    row().w_full().h_full().fill(bg).child(sidebar).child(main_pane)
+    let panel_frame = el()
+        .key("panel-frame")
+        .grow(1.0)
+        .h_full()
+        .radius(10.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(main_content);
+
+    let mut body = row().w_full().grow(1.0).min_h(0.0).pr(8.0).pb(8.0);
+    if s.sidebar_open {
+        body = body.child(sidebar);
+    } else {
+        body = body.pl(8.0);
+    }
+    body = body.child(panel_frame);
+
+    col()
+        .w_full()
+        .h_full()
+        .fill(bg_deep)
+        .child(titlebar)
+        .child(body)
 }
 
 fn main() {
@@ -931,7 +928,6 @@ fn main() {
         ("default", |_| {}),
         ("chat", |s: &mut State| {
             s.dark_override = Some(true);
-            s.show_diff = true;
             s.workspaces = vec![WorkspaceInfo {
                 id: "workstation-mobile".to_string(),
                 name: "mobile".to_string(),
@@ -952,22 +948,17 @@ fn main() {
                     Message {
                         id: 0,
                         role: "You".to_string(),
-                        content: "Run the test suite and inspect the diff.".to_string(),
+                        content: "Run the test suite on macOS and summarize.".to_string(),
                     },
                     Message {
                         id: 1,
                         role: "Hermes".to_string(),
-                        content: "All tests passed on macOS arm64.\n```\n./gradlew :shared:testDebugUnitTest -> BUILD SUCCESSFUL\n```".to_string(),
+                        content: "### Test Suite Passed\n\nAll unit tests passed on **macOS arm64**:\n\n```sh\n./gradlew :shared:testDebugUnitTest\n# BUILD SUCCESSFUL in 4s\n```".to_string(),
                     },
                 ],
             }];
             s.active_session = 0;
-            s.diff_text = "diff --git a/App.kt b/App.kt\n@@ -12,4 +12,5 @@\n-val debug = true\n+val debug = false\n+val version = \"1.2.0\"\n".to_string();
-            s.status = "1 workspace online".to_string();
-        }),
-        ("settings", |s: &mut State| {
-            s.dark_override = Some(true);
-            s.tab = Tab::Settings;
+            s.status = "1 workspace".to_string();
         }),
     ];
     spec.setup = Some(|s: &mut State, waker: Waker| {
@@ -977,5 +968,8 @@ fn main() {
         s.refresh_workspaces();
     });
     spec.poll = Some(|s: &mut State, _, _tx: &mut Tx| s.poll_events());
-    App::new(spec).run();
+    let app = App::new(spec);
+    #[cfg(target_os = "macos")]
+    let app = app.titlebar(rune::Titlebar::new(TITLEBAR_H).traffic_lights(14.0, 15.0));
+    app.run();
 }
