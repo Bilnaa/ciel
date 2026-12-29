@@ -91,6 +91,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/agent/reply", post(agent_reply))
         .route("/chat", post(chat_endpoint))
         .route("/sessions", get(list_sessions))
+        .route("/session-title", get(session_title))
         .route("/media", get(media_file))
         .with_state(state)
 }
@@ -669,4 +670,38 @@ async fn list_sessions(
         .map(|it| it.filter_map(Result::ok).collect::<Vec<_>>())
         .unwrap_or_default();
     Json(json!({"ok": true, "sessions": rows})).into_response()
+}
+
+/// Title Hermes keeps for a session (`sessions.title` in the profile's state.db), so the
+/// desktop shows the same label as Discord instead of the first words of the prompt.
+async fn session_title(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SessionQuery>) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let Some(ref db_path) = state.cfg.hermes_db else {
+        return Json(json!({"ok": true, "title": null})).into_response();
+    };
+    if !db_path.is_file() {
+        return Json(json!({"ok": true, "title": null})).into_response();
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return Json(json!({"ok": true, "title": null})).into_response();
+    };
+    let title: Option<String> = conn
+        .query_row(
+            "SELECT NULLIF(TRIM(COALESCE(title, '')), '') FROM sessions WHERE id = ?1",
+            [&q.id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    Json(json!({"ok": true, "title": title})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SessionQuery {
+    id: String,
 }

@@ -219,6 +219,7 @@ enum UiEvent {
     },
     ChatError(String),
     MediaLoaded { path: String, state: MediaState },
+    SessionTitle { session_id: String, title: String },
     TermOutput { cmd: String, output: String, exit_code: i32 },
     TermChunk(Arc<hermes_desk_terminal::TerminalSnapshot>),
 }
@@ -875,6 +876,8 @@ struct State {
     project_icons: std::collections::HashMap<String, Option<rune::Pixels>>,
     /// Decoded `MEDIA:` attachments by path.
     media_states: std::collections::HashMap<String, MediaState>,
+    /// Session ids whose Hermes title was already requested (avoid a request per frame).
+    title_pending: std::collections::HashSet<String>,
     /// Path of the attachment open in the full-window lightbox (`rune_kit::Preview`).
     viewing_media: Option<String>,
     /// rune-kit's `ImageZoom`, the state `Preview` reads and writes (fit, zoom, pan, glide).
@@ -978,6 +981,7 @@ impl State {
             collapsed_tools: std::collections::HashSet::new(),
             project_icons: std::collections::HashMap::new(),
             media_states: std::collections::HashMap::new(),
+            title_pending: std::collections::HashSet::new(),
             viewing_media: None,
             image_zoom: rune_kit::ImageZoom::new(),
             side_panel: None,
@@ -1013,6 +1017,7 @@ impl State {
             rt,
         };
         st.sync_media();
+        st.sync_titles();
         st
     }
 
@@ -1338,6 +1343,7 @@ impl State {
             self.active_session = idx;
             self.tab = Tab::Chat;
             self.sync_media();
+            self.sync_titles();
             if let Some(wid) = self.sessions[idx].workspace_id.clone() {
                 self.active_workspace = Some(wid);
             }
@@ -1713,7 +1719,40 @@ impl State {
         self.stream_abort = Some(handle.abort_handle());
     }
 
-    /// Resolves a `MEDIA:` attachment through the hub: auth and the path allowlist live there,
+    /// Pulls the title Hermes keeps for a session (same label as the Discord thread).
+    fn spawn_title_fetch(&mut self, session_id: String) {
+        if !self.title_pending.insert(session_id.clone()) {
+            return;
+        }
+        let cfg = Config::load().unwrap_or_default();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let client = HubClient::new(cfg.server_url, cfg.token);
+            if let Ok(Some(title)) = client.fetch_session_title(&session_id).await {
+                let _ = tx.send(UiEvent::SessionTitle { session_id, title });
+                if let Ok(g) = waker.lock() {
+                    if let Some(w) = g.as_ref() {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Refreshes the titles of every session Hermes knows.
+    fn sync_titles(&mut self) {
+        let ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|r| r.session_id.clone())
+            .collect();
+        for id in ids {
+            self.spawn_title_fetch(id);
+        }
+    }
+
+    /// Resolves a `MEDIA:` attachment through the hub    /// Resolves a `MEDIA:` attachment through the hub: auth and the path allowlist live there,
     /// so the desktop side never needs filesystem access on the hub machine.
     fn spawn_media_fetch(&mut self, path: String) {
         if self.media_states.contains_key(&path) {
@@ -1883,11 +1922,27 @@ impl State {
                     }
                     self.streaming = false;
                     self.sync_media();
+                    if let Some(sid) = self.current_session().session_id.clone() {
+                        self.title_pending.remove(&sid);
+                        self.spawn_title_fetch(sid);
+                    }
                     self.persist();
                     if let Some(next) = self.prompt_queue.pop_front() {
                         self.dispatch_prompt(next);
                     } else {
                         self.status = "Ready".to_string();
+                    }
+                }
+                UiEvent::SessionTitle { session_id, title } => {
+                    if let Some(rec) = self
+                        .sessions
+                        .iter_mut()
+                        .find(|r| r.session_id.as_deref() == Some(session_id.as_str()))
+                    {
+                        if !title.is_empty() && rec.title != title {
+                            rec.title = title;
+                            self.persist();
+                        }
                     }
                 }
                 UiEvent::MediaLoaded { path, state } => {
