@@ -1828,6 +1828,40 @@ fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
         .child(icon(&ic::ARROW_UP, 15.0).color(ink))
 }
 
+
+/// OpenCode width rules (features/panels/src/width.rs): the conversation is the reference
+/// width (600 default, 450 before a drag, 400 after), the side pane takes what remains
+/// (480 reserved before a drag, 320 floor), and the split stays proportional when the window
+/// is too narrow for both minimums.
+fn chat_split(
+    win_w: f32,
+    sidebar_open: bool,
+    narrow: bool,
+    side_open: bool,
+    stored_chat_w: f32,
+) -> (f32, f32) {
+    let sidebar_used = if sidebar_open && !narrow { SIDEBAR_W } else { 0.0 };
+    let avail = (win_w - sidebar_used - 8.0 - 8.0 - 8.0).max(0.0);
+    let resized = stored_chat_w > 0.0;
+    let chat_floor = if resized { CHAT_MIN_W } else { CHAT_FIT_W };
+    if narrow {
+        (0.0, avail)
+    } else if !side_open {
+        (avail, 0.0)
+    } else {
+        let min_total = chat_floor + SIDE_MIN_W;
+        if avail < min_total {
+            (avail * (chat_floor / min_total), avail * (SIDE_MIN_W / min_total))
+        } else {
+            let pane = if resized { SIDE_MIN_W } else { SIDE_FIT_W };
+            let max_chat = chat_floor.max(avail - pane);
+            let base = if resized { stored_chat_w } else { CHAT_DEFAULT_W };
+            let cw = base.max(chat_floor.min(max_chat)).min(max_chat);
+            (cw, avail - cw)
+        }
+    }
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
     let k = rune_theme_opencode::kit(dark);
@@ -2339,23 +2373,58 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .child(icon(&ic::CHEVRON_DOWN, 15.0).color(muted)),
                     )
                     .child(rule(1.5, fg.alpha(0.45)));
+                // Single-line hero needs the whole line (heading 275.3 pt + gaps + the
+                // picker's natural 269.3 pt = 569.6 pt); below that the picker moves to its
+                // own line instead of collapsing to a bare ellipsis. The room comes from the
+                // previous frame's layout, so no width formula is duplicated here.
+                let [hero_win_w, _] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+                let hero_narrow = hero_win_w < NARROW_BREAKPOINT;
+                let (hero_chat_w, hero_avail) = chat_split(
+                    hero_win_w,
+                    s.sidebar_open,
+                    hero_narrow,
+                    s.side_panel.is_some(),
+                    s.chat_w,
+                );
+                // In narrow mode the chat takes the whole strip (the second component).
+                let hero_chat_w = if hero_narrow { hero_avail } else { hero_chat_w };
+                // The hero line sits inside the 20 pt gutters of the timeline.
+                let hero_stacked = hero_chat_w - 40.0 < 570.0;
+                let hero_line = if hero_stacked {
+                    col()
+                        .key("hero-title")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .items_center()
+                        .child(text("What should we build in").font(HERO).color(fg))
+                        .child(
+                            row()
+                                .max_w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(hero_ws_btn)
+                                .child(text("?").font(HERO).color(fg)),
+                        )
+                } else {
+                    row()
+                        .key("hero-title")
+                        .max_w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(text("What should we build in").font(HERO).color(fg))
+                        .child(hero_ws_btn)
+                        .child(text("?").font(HERO).color(fg))
+                };
                 msg_list = msg_list.child(
                     col()
                         .w_full()
                         .pt(72.0)
                         .gap(10.0)
                         .items_center()
-                        .child(
-                            row()
-                                .key("hero-title")
-                                .max_w_full()
-                                .min_w(0.0)
-                                .gap(6.0)
-                                .center_y()
-                                .child(text("What should we build in").font(HERO).color(fg))
-                                .child(hero_ws_btn)
-                                .child(text("?").font(HERO).color(fg)),
-                        )
+                        .child(hero_line)
                         .child(
                             row()
                                 .gap(6.0)
@@ -2933,28 +3002,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // `SESSION_MIN_W` 400), the side region takes the remainder with `REVIEW_FIT_W` 480 kept
         // before any drag and `SIDE_PANE_MIN_W` 320 after; below `narrow::BREAKPOINT` 768 pt the
         // sidebar and side region collapse like OpenCode's narrow shell.
-        let win_w = win_w_early;
-        let sidebar_used = if s.sidebar_open && !narrow { SIDEBAR_W } else { 0.0 };
-        let avail = (win_w - sidebar_used - 8.0 - 8.0 - 8.0).max(0.0);
-        let resized = s.chat_w > 0.0;
-        let chat_floor = if resized { CHAT_MIN_W } else { CHAT_FIT_W };
         let side_open = s.side_panel.is_some();
-        let (chat_w, side_w) = if narrow {
-            (0.0, avail)
-        } else if !side_open {
-            (avail, 0.0)
-        } else {
-            let min_total = chat_floor + SIDE_MIN_W;
-            if avail < min_total {
-                (avail * (chat_floor / min_total), avail * (SIDE_MIN_W / min_total))
-            } else {
-                let pane = if resized { SIDE_MIN_W } else { SIDE_FIT_W };
-                let max_chat = chat_floor.max(avail - pane);
-                let base = if resized { s.chat_w } else { CHAT_DEFAULT_W };
-                let cw = base.max(chat_floor.min(max_chat)).min(max_chat);
-                (cw, avail - cw)
-            }
-        };
+        let (chat_w, side_w) = chat_split(win_w_early, s.sidebar_open, narrow, side_open, s.chat_w);
         s.chat_eff.set(chat_w);
         let handle = el()
             .key("side-resize")
@@ -3526,6 +3575,24 @@ fn main() {
                 ],
             }];
             s.active_session = 0;
+            s.status = "1 workspace".to_string();
+        }),
+        ("panel", |s: &mut State| {
+            s.dark_override = Some(true);
+            s.workspaces = vec![WorkspaceInfo {
+                id: "mac-3.home-mobile".to_string(),
+                name: "mac-3.home-mobile".to_string(),
+                host: "Mac".to_string(),
+                os: "macos".to_string(),
+                root: "/Users/nabil/mobile".to_string(),
+                read_only: false,
+                no_exec: false,
+                last_seen: 0.0,
+            }];
+            s.active_workspace = Some("mac-3.home-mobile".to_string());
+            s.sessions = vec![new_session_record(Some("mac-3.home-mobile".to_string()))];
+            s.active_session = 0;
+            s.side_panel = Some(SidePanel::Launcher);
             s.status = "1 workspace".to_string();
         }),
         ("settings", |s: &mut State| {
