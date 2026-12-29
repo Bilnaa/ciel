@@ -2033,6 +2033,7 @@ fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color) -> El {
             text(short)
                 .font(LABEL_SM)
                 .color(muted)
+                .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
@@ -3159,6 +3160,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .justify_end()
                         .child(
                             el().max_w(560.0)
+                                .shrink()
+                                .min_w(0.0)
                                 .px(14.0)
                                 .py(9.0)
                                 .radius(10.0)
@@ -3168,6 +3171,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     text(m.content.clone())
                                         .font(BODY)
                                         .color(fg)
+                                        .wrap()
                                         .shrink()
                                         .min_w(0.0),
                                 ),
