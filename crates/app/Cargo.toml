@@ -9,6 +9,7 @@ name = "hermes-desk-app"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 hermes-desk-core = { path = "../core" }
 hostname.workspace = true
 portable-pty = "0.9"

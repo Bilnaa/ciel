@@ -87,6 +87,8 @@ enum ContextMenuTarget {
     SessionTab(usize),
     Workspace(String),
     ChatArea,
+    /// Submenu that snoozes the sessions until one of the presets.
+    SnoozeMenu(Vec<usize>),
 }
 
 fn run_git(root: &str, args: &[&str]) -> String {
@@ -208,6 +210,105 @@ struct SessionRecord {
     messages: Vec<Message>,
     #[serde(default)]
     updated_at: i64,
+    /// When the session was settled (epoch seconds), as T3 Code's `settledAt`: the thread left
+    /// the active list for the Settled shelf. `settled_at.is_some()` means settled.
+    #[serde(default)]
+    settled_at: Option<i64>,
+    /// Snoozed until then (epoch seconds): hidden from the active list until the time passes.
+    #[serde(default)]
+    snoozed_until: Option<i64>,
+    /// Per-session opt-out of auto-settle (`autoSettleDisabledAt` in T3 Code).
+    #[serde(default)]
+    auto_settle_disabled: bool,
+}
+
+/// Inactivity after which a session settles itself, in days. T3 Code defaults to 7
+/// (`DEFAULT_SIDEBAR_AUTO_SETTLE_AFTER_DAYS`); 0 turns auto-settle off.
+fn default_auto_settle_days() -> u32 {
+    7
+}
+
+/// Auto-settle rule: a session untouched for `days` days settles itself, unless auto-settle is
+/// off (`days == 0`), the user opted it out, it is already settled or snoozed, or a run in
+/// progress protects it.
+fn auto_settle_due(sess: &SessionRecord, now: i64, days: u32, protected: bool) -> bool {
+    days > 0
+        && sess.settled_at.is_none()
+        && !sess.auto_settle_disabled
+        && sess.snoozed_until.is_none()
+        && !protected
+        && sess.updated_at <= now - i64::from(days) * 86_400
+}
+
+/// How long the sidebar offers to undo a settle or a snooze, in seconds.
+const UNDO_WINDOW_S: f64 = 8.0;
+
+/// Clock glyph for snooze, on the same 16 px grid as the OpenCode icon pack (which has none).
+static CLOCK: Icon = Icon {
+    name: "clock",
+    view: 16.0,
+    body: r#"<path d="M14.5 8c0 3.5899-2.9101 6.5-6.5 6.5-3.58985 0-6.5-2.9101-6.5-6.5C1.5 4.41015 4.41015 1.5 8 1.5c3.5899 0 6.5 2.91015 6.5 6.5Z" stroke="currentColor"/><path d="M8 4.5V8l2.5 1.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
+
+/// The last settle or snooze, still undoable: the sessions it moved with their previous
+/// settled/snoozed stamps. Mirrors T3 Code's sidebar undo notice.
+struct UndoNotice {
+    label: String,
+    prev: Vec<(String, Option<i64>, Option<i64>)>,
+    at: std::time::Instant,
+}
+
+/// Snooze choices after T3 Code's default presets: in an hour, in three hours, tonight 18:00
+/// (or in an hour when it is already past), tomorrow 09:00, next Monday 09:00.
+fn snooze_presets(now: i64) -> Vec<(String, i64)> {
+    use chrono::{Datelike, Duration, Local, TimeZone, Weekday};
+    let at = Local
+        .timestamp_opt(now, 0)
+        .single()
+        .unwrap_or_else(Local::now);
+    let tonight = at.date_naive().and_hms_opt(18, 0, 0).unwrap();
+    let tonight = if tonight <= at.naive_local() {
+        at + Duration::hours(1)
+    } else {
+        Local.from_local_datetime(&tonight).single().unwrap_or(at)
+    };
+    let tomorrow = Local
+        .from_local_datetime(
+            &(at.date_naive() + Duration::days(1))
+                .and_hms_opt(9, 0, 0)
+                .unwrap(),
+        )
+        .single()
+        .unwrap_or(at + Duration::hours(24));
+    let days_to_monday = i64::from(
+        (Weekday::Mon.num_days_from_monday() + 7 - at.weekday().num_days_from_monday()) % 7,
+    );
+    let days_to_monday = if days_to_monday == 0 {
+        7
+    } else {
+        days_to_monday
+    };
+    let monday = Local
+        .from_local_datetime(
+            &(at.date_naive() + Duration::days(days_to_monday))
+                .and_hms_opt(9, 0, 0)
+                .unwrap(),
+        )
+        .single()
+        .unwrap_or(at + Duration::days(days_to_monday));
+    vec![
+        (
+            "In 1 hour".to_string(),
+            (at + Duration::hours(1)).timestamp(),
+        ),
+        (
+            "In 3 hours".to_string(),
+            (at + Duration::hours(3)).timestamp(),
+        ),
+        ("Tonight, 18:00".to_string(), tonight.timestamp()),
+        ("Tomorrow, 09:00".to_string(), tomorrow.timestamp()),
+        ("Monday, 09:00".to_string(), monday.timestamp()),
+    ]
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -219,6 +320,8 @@ struct PersistedState {
     dark_override: Option<bool>,
     #[serde(default)]
     chat_w: f32,
+    #[serde(default = "default_auto_settle_days")]
+    auto_settle_days: u32,
 }
 
 enum UiEvent {
@@ -260,6 +363,8 @@ enum UiEvent {
         exit_code: i32,
     },
     TermChunk(Arc<hermes_desk_terminal::TerminalSnapshot>),
+    /// The undo window of a settle or a snooze ran out.
+    UndoExpired,
 }
 
 /// One interactive shell hosted in a real PTY (`portable-pty`), the way OpenCode's terminal
@@ -961,6 +1066,16 @@ struct State {
     context_menu: Option<(f32, f32, ContextMenuTarget)>,
     selected_sessions: std::collections::HashSet<usize>,
     selection_anchor: Option<usize>,
+    /// Session row under the pointer (`on_hover_change`), so its Settle/Snooze controls take
+    /// the place of the age like T3 Code's sidebar row.
+    hovered_session: Option<usize>,
+    /// Last settle/snooze, undoable for `UNDO_WINDOW_S` seconds (T3 Code's sidebar undo notice).
+    undo_notice: Option<UndoNotice>,
+    /// Inactivity after which a session settles itself, in days; 0 = never.
+    auto_settle_days: u32,
+    /// Shelves of the sidebar: settled and snoozed sessions are listed apart, collapsed.
+    settled_open: bool,
+    snoozed_open: bool,
     dropdown_anchor: Option<&'static str>,
     panel_menu_open: bool,
     narrow_more_open: bool,
@@ -992,6 +1107,9 @@ fn new_session_record(workspace_id: Option<String>) -> SessionRecord {
         workspace_id,
         messages: Vec::new(),
         updated_at: now_ts(),
+        settled_at: None,
+        snoozed_until: None,
+        auto_settle_disabled: false,
     }
 }
 
@@ -1074,6 +1192,11 @@ impl State {
             context_menu: None,
             selected_sessions: std::collections::HashSet::new(),
             selection_anchor: None,
+            hovered_session: None,
+            undo_notice: None,
+            auto_settle_days: saved.auto_settle_days,
+            settled_open: false,
+            snoozed_open: false,
             dropdown_anchor: None,
             panel_menu_open: false,
             narrow_more_open: false,
@@ -1092,6 +1215,8 @@ impl State {
         };
         st.sync_media();
         st.sync_titles();
+        st.wake_due_snoozes(now_ts());
+        st.auto_settle_sessions(now_ts());
         st.remount_saved(&saved_workspaces);
         st
     }
@@ -1132,6 +1257,7 @@ impl State {
             active_session: self.active_session,
             dark_override: self.dark_override,
             chat_w: self.chat_w,
+            auto_settle_days: self.auto_settle_days,
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(path, json);
@@ -1144,6 +1270,184 @@ impl State {
 
     fn current_session_mut(&mut self) -> &mut SessionRecord {
         &mut self.sessions[self.active_session]
+    }
+
+    /// A session belongs to the active list when neither settled nor still snoozed.
+    fn is_active_session(sess: &SessionRecord, now: i64) -> bool {
+        sess.settled_at.is_none() && !sess.snoozed_until.is_some_and(|until| until > now)
+    }
+
+    /// Snoozes that ran out bring their session back to the active list.
+    fn wake_due_snoozes(&mut self, now: i64) -> bool {
+        let mut changed = false;
+        for sess in &mut self.sessions {
+            if sess.snoozed_until.is_some_and(|until| until <= now) {
+                sess.snoozed_until = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Auto-settle, after T3 Code's `sidebarAutoSettleAfterDays`: a session left untouched
+    /// that many days settles itself. A run in progress keeps its session, and a session with
+    /// auto-settle turned off is left alone.
+    fn auto_settle_sessions(&mut self, now: i64) -> bool {
+        let active = self.active_session;
+        let streaming = self.streaming;
+        let mut changed = false;
+        for (idx, sess) in self.sessions.iter_mut().enumerate() {
+            if auto_settle_due(sess, now, self.auto_settle_days, streaming && idx == active) {
+                sess.settled_at = Some(now);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Keeps the sessions that just moved for `UNDO_WINDOW_S` seconds, then forgets them.
+    fn offer_undo(&mut self, label: &str, prev: Vec<(String, Option<i64>, Option<i64>)>) {
+        if prev.is_empty() {
+            return;
+        }
+        let count = prev.len();
+        let text = if count > 1 {
+            format!("{label} {count}")
+        } else {
+            label.to_string()
+        };
+        self.undo_notice = Some(UndoNotice {
+            label: text,
+            prev,
+            at: std::time::Instant::now(),
+        });
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(UNDO_WINDOW_S)).await;
+            let _ = tx.send(UiEvent::UndoExpired);
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+    }
+
+    fn undo_last(&mut self) {
+        let Some(notice) = self.undo_notice.take() else {
+            return;
+        };
+        for (key, settled_at, snoozed_until) in notice.prev {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| s.key == key) {
+                sess.settled_at = settled_at;
+                sess.snoozed_until = snoozed_until;
+            }
+        }
+        self.persist();
+    }
+
+    /// Settle sessions (T3 Code's `thread.settle`): they leave the active list for the
+    /// Settled shelf. A run in progress keeps its session, and an undo is offered.
+    fn settle_sessions(&mut self, idxs: &[usize], now: i64) {
+        let active = self.active_session;
+        let streaming = self.streaming;
+        let mut prev = Vec::new();
+        for &idx in idxs {
+            let Some(sess) = self.sessions.get_mut(idx) else {
+                continue;
+            };
+            if sess.settled_at.is_some() || (streaming && idx == active) {
+                continue;
+            }
+            prev.push((sess.key.clone(), sess.settled_at, sess.snoozed_until));
+            sess.settled_at = Some(now);
+            sess.snoozed_until = None;
+        }
+        self.offer_undo("Settled", prev);
+        self.persist();
+    }
+
+    /// Settle the session open in the chat, then open the next active one. T3 Code's
+    /// `settleAndAdvance`.
+    fn settle_and_advance(&mut self) {
+        let now = now_ts();
+        let idx = self.active_session;
+        if idx >= self.sessions.len() || self.streaming || self.sessions[idx].settled_at.is_some() {
+            return;
+        }
+        self.settle_sessions(&[idx], now);
+        let n = self.sessions.len();
+        for step in 1..n {
+            let cand = (idx + step) % n;
+            if Self::is_active_session(&self.sessions[cand], now) {
+                self.active_session = cand;
+                self.active_workspace = self.sessions[cand].workspace_id.clone();
+                break;
+            }
+        }
+    }
+
+    fn unsettle_session(&mut self, idx: usize) {
+        if let Some(sess) = self.sessions.get_mut(idx) {
+            if sess.settled_at.take().is_some() {
+                self.persist();
+            }
+        }
+    }
+
+    fn snooze_sessions(&mut self, idxs: &[usize], until: i64) {
+        let active = self.active_session;
+        let streaming = self.streaming;
+        let mut prev = Vec::new();
+        for &idx in idxs {
+            let Some(sess) = self.sessions.get_mut(idx) else {
+                continue;
+            };
+            if sess.settled_at.is_some() || (streaming && idx == active) {
+                continue;
+            }
+            prev.push((sess.key.clone(), sess.settled_at, sess.snoozed_until));
+            sess.snoozed_until = Some(until);
+        }
+        self.offer_undo("Snoozed", prev);
+        self.persist();
+    }
+
+    fn unsnooze_session(&mut self, idx: usize) {
+        if let Some(sess) = self.sessions.get_mut(idx) {
+            if sess.snoozed_until.take().is_some() {
+                self.persist();
+            }
+        }
+    }
+
+    /// Opens the snooze submenu at the current context-menu anchor.
+    fn snooze_menu(&mut self, idxs: Vec<usize>) {
+        if let Some((x, y, _)) = self.context_menu {
+            self.context_menu = Some((x, y, ContextMenuTarget::SnoozeMenu(idxs)));
+        }
+    }
+
+    fn toggle_auto_settle(&mut self, idx: usize) {
+        if let Some(sess) = self.sessions.get_mut(idx) {
+            sess.auto_settle_disabled = !sess.auto_settle_disabled;
+            self.persist();
+        }
+    }
+
+    /// Sessions on the two shelves of the sidebar: (snoozed, settled) indexes.
+    fn shelf_indexes(&self, now: i64) -> (Vec<usize>, Vec<usize>) {
+        let mut snoozed = Vec::new();
+        let mut settled = Vec::new();
+        for (idx, sess) in self.sessions.iter().enumerate() {
+            if sess.settled_at.is_some() {
+                settled.push(idx);
+            } else if sess.snoozed_until.is_some_and(|until| until > now) {
+                snoozed.push(idx);
+            }
+        }
+        (snoozed, settled)
     }
 
     fn client(&self) -> Option<HubClient> {
@@ -1534,6 +1838,15 @@ impl State {
             } else {
                 self.open_picker();
             }
+            return true;
+        }
+        // T3 Code's `thread.settle` binding: settle the session on screen and open the next
+        // active one (settleAndAdvance).
+        if (ev.mods.cmd || ev.mods.ctrl)
+            && ev.mods.shift
+            && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("s"))
+        {
+            self.settle_and_advance();
             return true;
         }
         if !self.picker_open {
@@ -2110,11 +2423,15 @@ impl State {
                     }
                     self.streaming = false;
                     self.sync_media();
+                    // Latest activity keeps the session from settling itself (T3 Code's
+                    // settlement date follows the latest message).
+                    self.current_session_mut().updated_at = now_ts();
                     if let Some(sid) = self.current_session().session_id.clone() {
                         self.title_pending.remove(&sid);
                         self.spawn_title_fetch(sid);
                     }
                     self.persist();
+                    self.auto_settle_sessions(now_ts());
                     if let Some(next) = self.prompt_queue.pop_front() {
                         self.dispatch_prompt(next);
                     } else {
@@ -2138,6 +2455,14 @@ impl State {
                 }
                 UiEvent::TermChunk(snap) => {
                     self.term_screen = Some(snap);
+                }
+                UiEvent::UndoExpired => {
+                    if let Some(notice) = &self.undo_notice {
+                        if notice.at.elapsed().as_secs_f64() >= UNDO_WINDOW_S - 0.1 {
+                            self.undo_notice = None;
+                            changed = true;
+                        }
+                    }
                 }
                 UiEvent::TermOutput {
                     cmd,
@@ -3585,9 +3910,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         sess_list = sess_list.child(bulk_bar);
     }
     let accent = Color::srgb_u8(99, 102, 241);
+    let now = now_ts();
+    let (snoozed_idxs, settled_idxs) = s.shelf_indexes(now);
     for idx in 0..s.sessions.len() {
+        if !State::is_active_session(&s.sessions[idx], now) {
+            continue;
+        }
         let selected = idx == s.active_session && s.tab == Tab::Chat;
         let is_multi = s.selected_sessions.contains(&idx);
+        let busy = s.streaming && idx == s.active_session;
+        let hovered = s.hovered_session == Some(idx) && !busy;
         let (key, title, updated_at, ws_id) = {
             let sess = &s.sessions[idx];
             (
@@ -3635,6 +3967,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                 s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
             })
+            .on_hover_change(move |s: &mut State, inside: bool, _tx: &mut Tx| {
+                if inside {
+                    s.hovered_session = Some(idx);
+                } else if s.hovered_session == Some(idx) {
+                    s.hovered_session = None;
+                }
+            })
             .child(workspace_badge(ws_label, ws_px, dark))
             .child(
                 text(title)
@@ -3644,12 +3983,187 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0),
-            )
-            .child(text(age).font(BADGE).color(muted));
+            );
+        // T3 Code's sidebar row: the Settle and Snooze controls take the place of the age
+        // while the row is under the pointer.
+        if hovered {
+            let settle_key = key.clone();
+            let snooze_key = key.clone();
+            item = item
+                .child(
+                    el().key(format!("sess-settle-{settle_key}"))
+                        .role("button")
+                        .cursor(Cursor::Pointer)
+                        .size(20.0, 20.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(pressed_bg)
+                        .on_press(move |s: &mut State| {
+                            if idx == s.active_session {
+                                s.settle_and_advance();
+                            } else {
+                                s.settle_sessions(&[idx], now_ts());
+                            }
+                        })
+                        .child(icon(&ic::CIRCLE_CHECK, 14.0).color(muted)),
+                )
+                .child(
+                    el().key(format!("sess-snooze-{snooze_key}"))
+                        .role("button")
+                        .cursor(Cursor::Pointer)
+                        .size(20.0, 20.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(pressed_bg)
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if let Some(p) = tx.press_point() {
+                                s.context_menu =
+                                    Some((p.x, p.y, ContextMenuTarget::SnoozeMenu(vec![idx])));
+                            }
+                        })
+                        .child(icon(&CLOCK, 14.0).color(muted)),
+                );
+        } else {
+            item = item.child(text(age).font(BADGE).color(muted));
+        }
         if is_multi {
             item = item.border(1.0, accent.alpha(0.75));
         }
         sess_list = sess_list.child(item);
+    }
+
+    // The two shelves under the active list, collapsed by default: snoozed sessions until the
+    // preset time, settled sessions until reopened. T3 Code's sidebar.
+    let shelf_row = |idx: usize, badge: String| {
+        let (key, title, tag) = {
+            let sess = &s.sessions[idx];
+            (
+                sess.key.clone(),
+                sess.title.clone(),
+                sess.workspace_id.clone(),
+            )
+        };
+        let ws_label = tag
+            .as_deref()
+            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid))
+            .map(|w| w.name.clone())
+            .or(tag)
+            .unwrap_or_else(|| "HD".to_string());
+        row()
+            .key(format!("shelf-{key}"))
+            .role("button")
+            .cursor(Cursor::Pointer)
+            .h(28.0)
+            .w_full()
+            .px(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .hover(hover_bg)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let m = tx.mods();
+                s.click_session(idx, m.shift, m.cmd || m.ctrl);
+            })
+            .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+                s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
+            })
+            .child(workspace_badge(&ws_label, None, dark))
+            .child(
+                text(title)
+                    .font(LABEL)
+                    .color(muted)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(text(badge).font(BADGE).color(muted))
+    };
+    if !snoozed_idxs.is_empty() {
+        let open = s.snoozed_open;
+        sess_list = sess_list.child(
+            el().key("shelf-snoozed")
+                .role("button")
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(26.0)
+                .px(6.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover(hover_bg)
+                .on_press(|s: &mut State| s.snoozed_open = !s.snoozed_open)
+                .child(
+                    icon(
+                        if open {
+                            &ic::CHEVRON_DOWN
+                        } else {
+                            &ic::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(muted),
+                )
+                .child(
+                    text(format!("Snoozed ({})", snoozed_idxs.len()))
+                        .font(LABEL_SM)
+                        .color(muted),
+                ),
+        );
+        if open {
+            for &idx in &snoozed_idxs {
+                let until = s.sessions[idx].snoozed_until.unwrap_or(now);
+                let left = (until - now).max(0);
+                let badge = if left < 3600 {
+                    format!("{}m", (left / 60).max(1))
+                } else if left < 86_400 {
+                    format!("{}h", left / 3600)
+                } else {
+                    format!("{}d", left / 86_400)
+                };
+                let rowel = shelf_row(idx, badge);
+                sess_list = sess_list.child(rowel);
+            }
+        }
+    }
+    if !settled_idxs.is_empty() {
+        let open = s.settled_open;
+        sess_list = sess_list.child(
+            el().key("shelf-settled")
+                .role("button")
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(26.0)
+                .px(6.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover(hover_bg)
+                .on_press(|s: &mut State| s.settled_open = !s.settled_open)
+                .child(
+                    icon(
+                        if open {
+                            &ic::CHEVRON_DOWN
+                        } else {
+                            &ic::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(muted),
+                )
+                .child(
+                    text(format!("Settled ({})", settled_idxs.len()))
+                        .font(LABEL_SM)
+                        .color(muted),
+                ),
+        );
+        if open {
+            for &idx in &settled_idxs {
+                let badge = relative_age(s.sessions[idx].settled_at.unwrap_or(0));
+                let rowel = shelf_row(idx, badge);
+                sess_list = sess_list.child(rowel);
+            }
+        }
     }
 
     let sidebar = col()
@@ -3707,26 +4221,64 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0),
-        )
-        .child(
-            action_row(
-                "nav-settings",
-                &ic::SETTINGS_GEAR,
-                "Settings",
-                s.tab == Tab::Settings,
-                fg,
-                muted,
-                hover_bg,
-                pressed_bg,
-            )
-            .on_press(|s: &mut State| {
-                s.tab = if s.tab == Tab::Settings {
-                    Tab::Chat
-                } else {
-                    Tab::Settings
-                };
-            }),
         );
+    let undo_banner = s
+        .undo_notice
+        .as_ref()
+        .filter(|n| n.at.elapsed().as_secs_f64() < UNDO_WINDOW_S)
+        .map(|n| {
+            row()
+                .key("undo-notice")
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(hover_bg)
+                .child(
+                    text(n.label.clone())
+                        .font(BADGE)
+                        .color(fg)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key("undo-btn")
+                        .role("button")
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover(pressed_bg)
+                        .on_press(|s: &mut State| s.undo_last())
+                        .child(text("Undo").font(BADGE).color(fg)),
+                )
+        });
+    let mut sidebar = sidebar;
+    if let Some(banner) = undo_banner {
+        sidebar = sidebar.child(banner);
+    }
+    let sidebar = sidebar.child(
+        action_row(
+            "nav-settings",
+            &ic::SETTINGS_GEAR,
+            "Settings",
+            s.tab == Tab::Settings,
+            fg,
+            muted,
+            hover_bg,
+            pressed_bg,
+        )
+        .on_press(|s: &mut State| {
+            s.tab = if s.tab == Tab::Settings {
+                Tab::Chat
+            } else {
+                Tab::Settings
+            };
+        }),
+    );
 
     // Main panel (rounded inset card over bg_deep, matching OpenCode Desktop's panel frame)
     let main_content = match s.tab {
@@ -4231,6 +4783,45 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(theme_seg("theme-light", "Light", Some(false)))
                 .child(theme_seg("theme-dark", "Dark", Some(true)));
 
+            // T3 Code's `sidebarAutoSettleAfterDays`: inactivity (in days) after which a session
+            // settles itself. Off writes 0 and turns auto-settle off.
+            let auto_seg = |key: &str, label: &str, days: u32| {
+                let active = s.auto_settle_days == days;
+                el().key(key)
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .h(26.0)
+                    .px(10.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(if active {
+                        pressed_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(if active { Color::TRANSPARENT } else { hover_bg })
+                    .on_press(move |s: &mut State| {
+                        s.auto_settle_days = days;
+                        s.persist();
+                    })
+                    .child(
+                        text(label)
+                            .font(LABEL_SM)
+                            .color(if active { fg } else { muted }),
+                    )
+            };
+            let auto_settle_control = row()
+                .gap(2.0)
+                .px(3.0)
+                .py(3.0)
+                .radius(7.0)
+                .fill(bg)
+                .border(1.0, border)
+                .child(auto_seg("auto-off", "Off", 0))
+                .child(auto_seg("auto-1", "1 day", 1))
+                .child(auto_seg("auto-7", "7 days", 7))
+                .child(auto_seg("auto-30", "30 days", 30));
+
             let save_btn = el()
                 .key("save-settings")
                 .role("button")
@@ -4359,15 +4950,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 "settings-appearance",
                 surface_raised,
                 border,
-                vec![setting_row(
-                    "row-theme",
-                    "Theme",
-                    "Choose how Hermes Desk matches your desktop",
-                    fg,
-                    muted,
-                    theme_control,
-                    wrap_rows,
-                )],
+                vec![
+                    setting_row(
+                        "row-theme",
+                        "Theme",
+                        "Choose how Hermes Desk matches your desktop",
+                        fg,
+                        muted,
+                        theme_control,
+                        wrap_rows,
+                    ),
+                    setting_row(
+                        "row-auto-settle",
+                        "Auto-settle",
+                        "Sessions left untouched this long settle themselves into the Settled shelf",
+                        fg,
+                        muted,
+                        auto_settle_control,
+                        wrap_rows,
+                    ),
+                ],
             );
 
             // OpenCode `features/settings/src/shell.rs`: a rail of pages beside the open page;
@@ -5317,31 +5919,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         ));
     }
     if let Some((mx, my, target)) = s.context_menu.clone() {
-        let ctx_row =
-            |key: &'static str, glyph: &'static Icon, label: &'static str, hint: &'static str| {
-                row()
-                    .key(key)
-                    .role("button")
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .h(28.0)
-                    .px(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover(hover_bg)
-                    .press(pressed_bg)
-                    .child(icon(glyph, 14.0).color(muted))
-                    .child(
-                        text(label)
-                            .font(LABEL_SM)
-                            .color(fg)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(text(hint).font(BADGE).color(muted))
-            };
+        let ctx_row = |key: &str, glyph: &'static Icon, label: &str, hint: &str| {
+            row()
+                .key(key)
+                .role("button")
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(hover_bg)
+                .press(pressed_bg)
+                .child(icon(glyph, 14.0).color(muted))
+                .child(
+                    text(label)
+                        .font(LABEL_SM)
+                        .color(fg)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(text(hint).font(BADGE).color(muted))
+        };
         let mut menu = col()
             .key("context-menu-card")
             .w(210.0)
@@ -5373,6 +5974,99 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 ),
                         )
                         .child(rule(1.0, border));
+                }
+                // T3 Code's triage actions: settle (the session leaves the active list for the
+                // Settled shelf) and snooze (hidden until a preset time), plus the per-session
+                // auto-settle opt-out.
+                if s.selected_sessions.len() > 1 {
+                    let mut idxs: Vec<usize> = s.selected_sessions.iter().copied().collect();
+                    idxs.sort_unstable();
+                    let n = idxs.len();
+                    let settle_idxs = idxs.clone();
+                    let snooze_idxs = idxs.clone();
+                    menu = menu
+                        .child(
+                            ctx_row(
+                                "cm-settle",
+                                &ic::CIRCLE_CHECK,
+                                &format!("Settle ({n})"),
+                                "⌘⇧S",
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.context_menu = None;
+                                s.settle_sessions(&settle_idxs, now_ts());
+                            }),
+                        )
+                        .child(
+                            ctx_row("cm-snooze", &CLOCK, &format!("Snooze ({n})"), "").on_press(
+                                move |s: &mut State| {
+                                    s.snooze_menu(snooze_idxs.clone());
+                                },
+                            ),
+                        )
+                        .child(rule(1.0, border));
+                } else if let Some(sess) = s.sessions.get(idx) {
+                    let settled = sess.settled_at.is_some();
+                    let busy = s.streaming && idx == s.active_session;
+                    let auto_off = sess.auto_settle_disabled;
+                    menu = menu.child(if settled {
+                        ctx_row("cm-unsettle", &ic::CIRCLE_CHECK, "Unsettle", "").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.unsettle_session(idx);
+                            },
+                        )
+                    } else if busy {
+                        ctx_row(
+                            "cm-settle",
+                            &ic::CIRCLE_CHECK,
+                            "Settle (run in progress)",
+                            "",
+                        )
+                    } else {
+                        ctx_row("cm-settle", &ic::CIRCLE_CHECK, "Settle", "⌘⇧S").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.settle_sessions(&[idx], now_ts());
+                            },
+                        )
+                    });
+                    let snoozed = sess.snoozed_until.is_some_and(|t| t > now_ts());
+                    if !settled && !busy {
+                        menu = menu.child(if snoozed {
+                            ctx_row("cm-unsnooze", &CLOCK, "Wake now", "").on_press(
+                                move |s: &mut State| {
+                                    s.context_menu = None;
+                                    s.unsnooze_session(idx);
+                                },
+                            )
+                        } else {
+                            ctx_row("cm-snooze", &CLOCK, "Snooze", "").on_press(
+                                move |s: &mut State| {
+                                    s.snooze_menu(vec![idx]);
+                                },
+                            )
+                        });
+                    }
+                    if !settled {
+                        menu = menu.child(
+                            ctx_row(
+                                "cm-auto-settle",
+                                &ic::ARCHIVE,
+                                if auto_off {
+                                    "Turn auto-settle on"
+                                } else {
+                                    "Turn auto-settle off"
+                                },
+                                "",
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.context_menu = None;
+                                s.toggle_auto_settle(idx);
+                            }),
+                        );
+                    }
+                    menu = menu.child(rule(1.0, border));
                 }
                 menu = menu
                     .child(ctx_row("cm-new", &ic::PLUS, "New session", "").on_press(
@@ -5448,6 +6142,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.close_session(idx);
                         },
                     ));
+                }
+            }
+            ContextMenuTarget::SnoozeMenu(idxs) => {
+                menu = menu.child(
+                    row()
+                        .key("cm-snooze-caption")
+                        .w_full()
+                        .h(24.0)
+                        .px(10.0)
+                        .center_y()
+                        .child(text("Snooze until").font(BADGE).color(muted)),
+                );
+                for (i, (label, until)) in snooze_presets(now_ts()).into_iter().enumerate() {
+                    let idxs = idxs.clone();
+                    menu = menu.child(
+                        ctx_row(&format!("cm-snooze-{i}"), &CLOCK, &label, "").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.snooze_sessions(&idxs, until);
+                            },
+                        ),
+                    );
                 }
             }
             ContextMenuTarget::Workspace(ws_id) => {
@@ -5725,6 +6441,9 @@ fn main() {
                 session_id: None,
                 workspace_id: Some("workstation-mobile".to_string()),
                 updated_at: now_ts(),
+                settled_at: None,
+                snoozed_until: None,
+                auto_settle_disabled: false,
                 messages: vec![
                     Message {
                         id: 0,
@@ -5810,6 +6529,52 @@ fn main() {
             s.token_input = TextEdit::new("hd_live_••••••••••••••••");
             s.mount_input = TextEdit::new("~/dev/project");
             s.status = "Connected · 1 workspace(s)".to_string();
+        }),
+        ("settle", |s: &mut State| {
+            s.dark_override = Some(true);
+            s.workspaces = vec![WorkspaceInfo {
+                id: "workstation-mobile".to_string(),
+                name: "mobile".to_string(),
+                host: "workstation".to_string(),
+                os: "macos".to_string(),
+                root: "./mobile".to_string(),
+                read_only: false,
+                no_exec: false,
+                last_seen: 0.0,
+            }];
+            let now = now_ts();
+            let mk = |key: &str, title: &str, updated_at: i64| SessionRecord {
+                key: key.to_string(),
+                title: title.to_string(),
+                session_id: None,
+                workspace_id: Some("workstation-mobile".to_string()),
+                messages: Vec::new(),
+                updated_at,
+                settled_at: None,
+                snoozed_until: None,
+                auto_settle_disabled: false,
+            };
+            let mut snoozed = mk("demo-snoozed", "Review PR #42 diff", now - 3_600);
+            snoozed.snoozed_until = Some(now + 2 * 3_600);
+            let mut settled = mk("demo-settled", "Fix the tailwind build", now - 3 * 86_400);
+            settled.settled_at = Some(now - 3 * 86_400);
+            s.sessions = vec![
+                mk("demo-active", "Run tests & check diff", now - 600),
+                mk("demo-other", "Port the settle workflow", now - 1_800),
+                snoozed,
+                settled,
+            ];
+            s.active_session = 0;
+            s.active_workspace = Some("workstation-mobile".to_string());
+            s.settled_open = true;
+            s.snoozed_open = true;
+            s.hovered_session = Some(0);
+            s.undo_notice = Some(UndoNotice {
+                label: "Settled".to_string(),
+                prev: Vec::new(),
+                at: std::time::Instant::now(),
+            });
+            s.status = "1 workspace".to_string();
         }),
         ("picker", |s: &mut State| {
             s.dark_override = Some(true);
@@ -5992,5 +6757,65 @@ mod term_tests {
             terminal_tab_label(Some("/tmp"), "you", "host", "/home/you"),
             "you@host:/tmp"
         );
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    fn sess(updated_at: i64) -> SessionRecord {
+        SessionRecord {
+            key: "k".to_string(),
+            title: "t".to_string(),
+            session_id: None,
+            workspace_id: None,
+            messages: Vec::new(),
+            updated_at,
+            settled_at: None,
+            snoozed_until: None,
+            auto_settle_disabled: false,
+        }
+    }
+
+    /// T3 Code's rule (`sidebarAutoSettleAfterDays`, 7 days by default): a session untouched
+    /// for that long settles itself; opt-out, snooze, settled state and a live run win.
+    #[test]
+    fn auto_settle_follows_t3_code() {
+        let now = 1_000_000_000;
+        let day = 86_400;
+        assert!(auto_settle_due(&sess(now - 8 * day), now, 7, false));
+        assert!(!auto_settle_due(&sess(now - 6 * day), now, 7, false));
+        assert!(!auto_settle_due(&sess(now - 8 * day), now, 0, false));
+        let mut s = sess(now - 8 * day);
+        s.auto_settle_disabled = true;
+        assert!(!auto_settle_due(&s, now, 7, false));
+        let mut s = sess(now - 8 * day);
+        s.settled_at = Some(now - day);
+        assert!(!auto_settle_due(&s, now, 7, false));
+        let mut s = sess(now - 8 * day);
+        s.snoozed_until = Some(now + day);
+        assert!(!auto_settle_due(&s, now, 7, false));
+        assert!(!auto_settle_due(&sess(now - 8 * day), now, 7, true));
+    }
+
+    /// The snooze presets: in an hour, in three hours, tonight, tomorrow 09:00 and Monday
+    /// 09:00, all in the future.
+    #[test]
+    fn snooze_presets_match_t3_code() {
+        use chrono::{Datelike, Local, TimeZone, Timelike, Weekday};
+        let now = Local::now().timestamp();
+        let presets = snooze_presets(now);
+        assert_eq!(presets.len(), 5);
+        assert_eq!(presets[0].0, "In 1 hour");
+        assert_eq!(presets[0].1, now + 3_600);
+        assert_eq!(presets[1].0, "In 3 hours");
+        assert_eq!(presets[1].1, now + 3 * 3_600);
+        assert!(presets.iter().all(|(_, at)| *at > now));
+        let monday = Local.timestamp_opt(presets[4].1, 0).single().unwrap();
+        assert_eq!(monday.weekday(), Weekday::Mon);
+        assert_eq!(monday.hour(), 9);
+        let tomorrow = Local.timestamp_opt(presets[3].1, 0).single().unwrap();
+        assert_eq!(tomorrow.hour(), 9);
     }
 }
