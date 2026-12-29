@@ -30,8 +30,14 @@ const KEYCAP: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05);
 const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 
 const SIDEBAR_W: f32 = 240.0;
-/// OpenCode `SESSION_MIN_W` (width.rs): the chat column never shrinks below this.
+/// OpenCode `narrow::BREAKPOINT`: below this shell width the sidebar and side region collapse.
+const NARROW_BREAKPOINT: f32 = 768.0;
+/// OpenCode `SESSION_MIN_W` (width.rs): the chat column never shrinks below this once resized.
 const CHAT_MIN_W: f32 = 400.0;
+/// OpenCode `SESSION_FIT_W`: the chat floor before any divider drag.
+const CHAT_FIT_W: f32 = 450.0;
+/// OpenCode `REVIEW_FIT_W`: side width kept for a panel before any divider drag.
+const SIDE_FIT_W: f32 = 480.0;
 /// OpenCode `SIDE_PANE_MIN_W`.
 const SIDE_MIN_W: f32 = 320.0;
 /// OpenCode `SESSION_DEFAULT_W`: default chat width, the side region taking the remainder.
@@ -143,7 +149,7 @@ struct PersistedState {
     active_session: usize,
     dark_override: Option<bool>,
     #[serde(default)]
-    side_w: f32,
+    chat_w: f32,
 }
 
 enum UiEvent {
@@ -309,9 +315,9 @@ struct State {
     selection_anchor: Option<usize>,
     dropdown_anchor: Option<&'static str>,
     panel_menu_open: bool,
-    side_w: f32,
-    side_drag: Option<f32>,
-    side_eff: std::cell::Cell<f32>,
+    chat_w: f32,
+    chat_drag: Option<f32>,
+    chat_eff: std::cell::Cell<f32>,
     dd_query: TextEdit,
     status: String,
     rx: Receiver<UiEvent>,
@@ -398,9 +404,9 @@ impl State {
             selection_anchor: None,
             dropdown_anchor: None,
             panel_menu_open: false,
-            side_w: saved.side_w,
-            side_drag: None,
-            side_eff: std::cell::Cell::new(480.0),
+            chat_w: saved.chat_w,
+            chat_drag: None,
+            chat_eff: std::cell::Cell::new(600.0),
             dd_query: TextEdit::new(""),
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
@@ -423,7 +429,7 @@ impl State {
             sessions: self.sessions.clone(),
             active_session: self.active_session,
             dark_override: self.dark_override,
-            side_w: self.side_w,
+            chat_w: self.chat_w,
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(path, json);
@@ -2635,6 +2641,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let panel_frame = el()
         .key("panel-frame")
         .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .h_full()
         .radius(10.0)
         .fill(bg)
@@ -2644,14 +2652,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .child(main_content);
 
+    let [win_w_early, _win_h_early] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+    let narrow = win_w_early < NARROW_BREAKPOINT;
     let mut body = row().w_full().grow(1.0).min_h(0.0).pr(8.0).pb(8.0);
-    if s.sidebar_open {
+    if s.sidebar_open && !narrow {
         body = body.child(sidebar);
     } else {
         body = body.pl(8.0);
     }
     body = body.child(panel_frame);
-    if let Some(panel) = s.side_panel.clone() {
+    if let Some(panel) = s.side_panel.clone().filter(|_| !narrow) {
         // --- OpenCode side panel (features/panels): 48 pt tab strip (28 pt tabs, 6 radius, 8 apart,
         // `+` add button) above the pane body; the New Tab view is a centered 560 pt column of 41 pt
         // launcher cards with 18 pt keycap chords (`view/strip.rs`, `menus.rs`, `keycap.rs`).
@@ -2892,23 +2902,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         };
 
-        // Responsive side region (OpenCode `width.rs`): the chat column keeps at least
-        // `SESSION_MIN_W` (400 pt) around its default 600 pt, the side region takes the rest,
-        // floor `SIDE_PANE_MIN_W` (320 pt), and the divider is draggable (width persisted).
-        let [win_w, _win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
-        let sidebar_used = if s.sidebar_open { SIDEBAR_W } else { 0.0 };
-        let avail = (win_w - sidebar_used - 8.0 - 8.0).max(0.0);
-        let side_w = if avail < CHAT_MIN_W + SIDE_MIN_W {
-            (avail - CHAT_MIN_W).max(0.0).max(avail * (SIDE_MIN_W / (CHAT_MIN_W + SIDE_MIN_W)))
+        // Responsive row, ported from OpenCode `width.rs`: the chat panel holds a stored width
+        // (default `SESSION_DEFAULT_W` 600, floor `SESSION_FIT_W` 450 before any drag then
+        // `SESSION_MIN_W` 400), the side region takes the remainder with `REVIEW_FIT_W` 480 kept
+        // before any drag and `SIDE_PANE_MIN_W` 320 after; below `narrow::BREAKPOINT` 768 pt the
+        // sidebar and side region collapse like OpenCode's narrow shell.
+        let win_w = win_w_early;
+        let sidebar_used = if s.sidebar_open && !narrow { SIDEBAR_W } else { 0.0 };
+        let avail = (win_w - sidebar_used - 8.0 - 8.0 - 8.0).max(0.0);
+        let resized = s.chat_w > 0.0;
+        let chat_floor = if resized { CHAT_MIN_W } else { CHAT_FIT_W };
+        let side_open = s.side_panel.is_some() && !narrow;
+        let (chat_w, side_w) = if !side_open {
+            (avail, 0.0)
         } else {
-            let base = if s.side_w > 0.0 {
-                s.side_w
+            let min_total = chat_floor + SIDE_MIN_W;
+            if avail < min_total {
+                (avail * (chat_floor / min_total), avail * (SIDE_MIN_W / min_total))
             } else {
-                avail - CHAT_DEFAULT_W
-            };
-            base.clamp(SIDE_MIN_W, (avail - CHAT_MIN_W).max(SIDE_MIN_W))
+                let pane = if resized { SIDE_MIN_W } else { SIDE_FIT_W };
+                let max_chat = chat_floor.max(avail - pane);
+                let base = if resized { s.chat_w } else { CHAT_DEFAULT_W };
+                let cw = base.max(chat_floor.min(max_chat)).min(max_chat);
+                (cw, avail - cw)
+            }
         };
-        s.side_eff.set(side_w);
+        s.chat_eff.set(chat_w);
         let handle = el()
             .key("side-resize")
             .w(8.0)
@@ -2916,19 +2935,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .cursor(Cursor::ResizeColumn)
             .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| match d.phase {
                 Phase::Down => {
-                    s.side_drag = Some(s.side_eff.get());
+                    s.chat_drag = Some(s.chat_eff.get());
                 }
                 Phase::Move => {
-                    if let Some(start) = s.side_drag {
-                        s.side_w = start - d.dx;
+                    if let Some(start) = s.chat_drag {
+                        s.chat_w = (start + d.dx).max(0.0);
                     }
                 }
                 Phase::Up => {
-                    s.side_drag = None;
+                    s.chat_drag = None;
                     s.persist();
                 }
             });
-        body = body.child(handle);
+        let side_shown = side_open;
+        if side_shown {
+            body = body.child(handle);
+        }
+
         body = body.child(
             el().key("side-region")
                 .w(side_w)
