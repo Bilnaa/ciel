@@ -3602,15 +3602,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             for (i, m) in sess.messages.iter().enumerate() {
                 let is_user = m.role == "You";
                 if is_user {
-                    // OpenCode prompt bubble (`session-view/src/timeline/parts_ui.rs`):
-                    // 14/21 text on `layer-02`, 12 by 8 inside, 10 pt corners, no border,
-                    // at most `min(82% of the column, 570.5)` wide.
+                    // OpenCode prompt bubble (`session-view/src/timeline/parts_ui.rs`): a column
+                    // sizes to its longest wrapped line up to `BUBBLE_MAX` (570.5), with 14/21
+                    // text on `layer-02`, 12 by 8 padding, and uniform 10 pt corners (per-corner
+                    // radii and fractional widths are not exposed in this Rune revision).
                     let bubble = row()
                         .key(format!("msg-{}-{}", sess.key, m.id))
                         .w_full()
                         .justify_end()
                         .child(
-                            el().max_w(opencode_style::BUBBLE_MAX)
+                            col()
+                                .max_w(opencode_style::BUBBLE_MAX)
                                 .shrink()
                                 .min_w(0.0)
                                 .px(12.0)
@@ -3638,7 +3640,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         let group_key = format!("tg-{}-{}", sess.key, m.id);
                         let collapsed = s.collapsed_tools.contains(&group_key);
                         let gk = group_key.clone();
-                        let mut header = row()
+                        let mut label_row = row().center_y();
+                        let clauses = activity_clauses(&m.tools);
+                        if clauses.is_empty() {
+                            label_row = label_row
+                                .child(text("Thought").font(opencode_style::UI_SMALL).color(muted));
+                        }
+                        for (ci, (verb, target)) in clauses.iter().enumerate() {
+                            if ci > 0 {
+                                label_row = label_row
+                                    .child(text(" · ").font(opencode_style::UI_SMALL).color(muted));
+                            }
+                            label_row = label_row
+                                .child(
+                                    text(format!("{verb} "))
+                                        .font(opencode_style::UI_SMALL)
+                                        .color(muted),
+                                )
+                                .child(
+                                    text(target.clone())
+                                        .font(opencode_style::UI_SMALL)
+                                        .color(fg),
+                                );
+                        }
+                        let header = row()
                             .key(format!("{group_key}-hdr"))
                             .role("button")
                             .cursor(Cursor::Pointer)
@@ -3649,26 +3674,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 if !s.collapsed_tools.remove(&gk) {
                                     s.collapsed_tools.insert(gk.clone());
                                 }
-                            });
-                        let clauses = activity_clauses(&m.tools);
-                        if clauses.is_empty() {
-                            header = header
-                                .child(text("Thought").font(opencode_style::UI_SMALL).color(muted));
-                        }
-                        for (ci, (verb, target)) in clauses.iter().enumerate() {
-                            if ci > 0 {
-                                header = header
-                                    .child(text(" · ").font(opencode_style::UI_SMALL).color(muted));
-                            }
-                            header = header
-                                .child(text(*verb).font(opencode_style::UI_SMALL).color(muted))
-                                .child(
-                                    text(target.clone())
-                                        .font(opencode_style::UI_SMALL)
-                                        .color(fg),
-                                );
-                        }
-                        header = header.child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
+                            })
+                            .child(label_row)
+                            .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
                         block = block.child(header);
                         if !collapsed {
                             let mut inner = col().w_full().gap(4.0).pl(12.0);
@@ -4003,14 +4011,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(composer_ws_btn)
                 .child(action_btn);
 
-            // OpenCode composer surface (`composer/view.rs` `apply_card_surface_in`):
-            // `composer_fill` (layer1 in dark, bg_base in light), 10 pt radius, no border.
-            let composer_card = col()
+            // OpenCode composer surface (`composer/view.rs` `apply_card_surface_in`): fill with
+            // `composer_fill` (layer1 in dark, bg_base in light), apply the kit's raised
+            // elevation shadow layers, and soften the clip so the card stands off the panel.
+            let mut composer_card = col()
                 .key("composer")
                 .w_full()
                 .max_w(opencode_style::DOCK_W)
                 .radius(opencode_style::COMPOSER_RADIUS)
-                .fill(if dark { k.c.layer_01 } else { k.c.bg_base })
+                .fill(if dark { k.c.layer_01 } else { k.c.bg_base });
+            for sh in &k.elevation.raised {
+                composer_card = composer_card.box_shadow(*sh);
+            }
+            let composer_card = composer_card
+                .clip_soft(0.0)
                 .child(prompt_field)
                 .child(composer_toolbar);
 
