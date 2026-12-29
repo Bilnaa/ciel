@@ -91,6 +91,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/agent/reply", post(agent_reply))
         .route("/chat", post(chat_endpoint))
         .route("/sessions", get(list_sessions))
+        .route("/media", get(media_file))
         .with_state(state)
 }
 
@@ -547,6 +548,84 @@ async fn chat_endpoint(
         Sse::new(ReceiverStream::new(rx))
             .keep_alive(KeepAlive::default())
             .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    path: String,
+}
+
+/// Content type for an agent attachment, by extension (the `MEDIA:` protocol the Hermes
+/// gateway uses on Discord and that the desktop client resolves through this endpoint).
+fn mime_for(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") | Some("oga") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("txt") | Some("md") | Some("log") => "text/plain; charset=utf-8",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serves a file the agent attached with `MEDIA:<abs path>`: only regular files under the
+/// hub user's home or `/tmp`, at most 64 MiB, and only with the hub token.
+async fn media_file(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(q): Query<MediaQuery>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let raw = PathBuf::from(q.path.trim());
+    if !raw.is_absolute() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "path must be absolute"}))).into_response();
+    }
+    let Ok(canon) = tokio::fs::canonicalize(&raw).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "not found"}))).into_response();
+    };
+    let mut roots: Vec<PathBuf> = vec![PathBuf::from("/tmp")];
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home));
+    }
+    if !roots.iter().any(|root| canon.starts_with(root)) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "path outside allowed roots"}))).into_response();
+    }
+    let Ok(meta) = tokio::fs::metadata(&canon).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "not found"}))).into_response();
+    };
+    if !meta.is_file() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "not a regular file"}))).into_response();
+    }
+    if meta.len() > 64 * 1024 * 1024 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"ok": false, "error": "file too large"}))).into_response();
+    }
+    match tokio::fs::read(&canon).await {
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, mime_for(&canon))],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
     }
 }
 

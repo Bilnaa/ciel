@@ -110,6 +110,19 @@ impl HubClient {
         Ok(resp.json().await?)
     }
 
+    /// Downloads an attachment the agent emitted as `MEDIA:<path>` on the hub machine.
+    pub async fn fetch_media(&self, path: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .auth(self.http.get(format!("{}/media", self.base_url)))
+            .query(&[("path", path)])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("media HTTP {}", resp.status()));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     pub async fn chat_stream<F>(&self, req: &ChatRequest, mut on_event: F) -> Result<Option<String>>
     where
         F: FnMut(ChatEvent),

@@ -110,11 +110,21 @@ struct ToolStep {
     error: bool,
 }
 
+/// What the client knows about one `MEDIA:` attachment.
+enum MediaState {
+    Loading,
+    Image(rune::Pixels),
+    Unsupported,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Message {
     id: usize,
     role: String,
     content: String,
+    /// Absolute paths the agent emitted as `MEDIA:<path>` lines (resolved through the hub).
+    #[serde(default)]
+    media: Vec<String>,
     #[serde(default)]
     tools: Vec<ToolStep>,
     #[serde(default)]
@@ -132,6 +142,31 @@ fn now_ts() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Splits the `MEDIA:<abs path>` lines the Hermes gateway appends to a reply (the same
+/// convention that attaches files on Discord) out of the displayed text.
+fn split_media(content: &str) -> (String, Vec<String>) {
+    let mut body: Vec<&str> = Vec::new();
+    let mut media: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("MEDIA:") {
+            let path = rest.trim().trim_matches(|c| c == '`' || c == '"' || c == '\'');
+            if !path.is_empty() && !path.starts_with("http://") && !path.starts_with("https://") {
+                if !media.iter().any(|m| m == path) {
+                    media.push(path.to_string());
+                }
+            }
+            continue;
+        }
+        body.push(line);
+    }
+    let mut text = body.join("\n");
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    (text, media)
 }
 
 fn relative_age(ts: i64) -> String {
@@ -183,6 +218,7 @@ enum UiEvent {
         output_tokens: u64,
     },
     ChatError(String),
+    MediaLoaded { path: String, state: MediaState },
     TermOutput { cmd: String, output: String, exit_code: i32 },
     TermChunk(Arc<hermes_desk_terminal::TerminalSnapshot>),
 }
@@ -837,6 +873,8 @@ struct State {
     stream_started: Option<std::time::Instant>,
     collapsed_tools: std::collections::HashSet<String>,
     project_icons: std::collections::HashMap<String, Option<rune::Pixels>>,
+    /// Decoded `MEDIA:` attachments by path.
+    media_states: std::collections::HashMap<String, MediaState>,
     side_panel: Option<SidePanel>,
     panel_body: String,
     panel_files: Vec<String>,
@@ -908,7 +946,7 @@ impl State {
                 .build()
                 .expect("tokio runtime"),
         );
-        Self {
+        let mut st = Self {
             tab: Tab::Chat,
             settings_page: SettingsPage::Appearance,
             dark_override: saved.dark_override,
@@ -935,6 +973,7 @@ impl State {
             stream_started: None,
             collapsed_tools: std::collections::HashSet::new(),
             project_icons: std::collections::HashMap::new(),
+            media_states: std::collections::HashMap::new(),
             side_panel: None,
             panel_body: String::new(),
             panel_files: Vec::new(),
@@ -966,7 +1005,9 @@ impl State {
             tx,
             waker: Arc::new(Mutex::new(None)),
             rt,
-        }
+        };
+        st.sync_media();
+        st
     }
 
     fn persist(&self) {
@@ -1290,6 +1331,7 @@ impl State {
             self.selection_anchor = Some(idx);
             self.active_session = idx;
             self.tab = Tab::Chat;
+            self.sync_media();
             if let Some(wid) = self.sessions[idx].workspace_id.clone() {
                 self.active_workspace = Some(wid);
             }
@@ -1564,6 +1606,7 @@ impl State {
                 id: next_id,
                 role: "You".to_string(),
                 content: prompt.clone(),
+                media: Vec::new(),
                 tools: Vec::new(),
                 reasoning: String::new(),
                 duration_s: 0.0,
@@ -1574,6 +1617,7 @@ impl State {
                 id: next_id + 1,
                 role: "Hermes".to_string(),
                 content: String::new(),
+                media: Vec::new(),
                 tools: Vec::new(),
                 reasoning: String::new(),
                 duration_s: 0.0,
@@ -1661,6 +1705,63 @@ impl State {
             }
         });
         self.stream_abort = Some(handle.abort_handle());
+    }
+
+    /// Resolves a `MEDIA:` attachment through the hub: auth and the path allowlist live there,
+    /// so the desktop side never needs filesystem access on the hub machine.
+    fn spawn_media_fetch(&mut self, path: String) {
+        if self.media_states.contains_key(&path) {
+            return;
+        }
+        self.media_states.insert(path.clone(), MediaState::Loading);
+        let cfg = Config::load().unwrap_or_default();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let client = HubClient::new(cfg.server_url, cfg.token);
+            let state = match client.fetch_media(&path).await {
+                Ok(bytes) => match image::load_from_memory(&bytes) {
+                    Ok(img) => {
+                        let img = if img.width() > 1600 {
+                            let h = (1600u64 * img.height() as u64 / img.width().max(1) as u64) as u32;
+                            img.resize(1600, h.max(1), image::imageops::FilterType::Lanczos3)
+                        } else {
+                            img
+                        };
+                        let rgba = img.to_rgba8();
+                        MediaState::Image(rune::Pixels::from_rgba(
+                            rgba.width(),
+                            rgba.height(),
+                            rgba.into_raw(),
+                        ))
+                    }
+                    Err(_) => MediaState::Unsupported,
+                },
+                Err(_) => MediaState::Unsupported,
+            };
+            let _ = tx.send(UiEvent::MediaLoaded { path, state });
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Requests every attachment of a session's messages that is not known yet.
+    fn sync_media(&mut self) {
+        let mut missing: Vec<String> = Vec::new();
+        for m in &self.sessions[self.active_session].messages {
+            let (_, media) = split_media(&m.content);
+            for p in media {
+                if !self.media_states.contains_key(&p) {
+                    missing.push(p);
+                }
+            }
+        }
+        for p in missing {
+            self.spawn_media_fetch(p);
+        }
     }
 
     fn save_settings(&mut self) {
@@ -1771,14 +1872,20 @@ impl State {
                         last.duration_s = elapsed;
                         last.input_tokens = input_tokens;
                         last.output_tokens = output_tokens;
+                        let (_, media) = split_media(&last.content);
+                        last.media = media;
                     }
                     self.streaming = false;
+                    self.sync_media();
                     self.persist();
                     if let Some(next) = self.prompt_queue.pop_front() {
                         self.dispatch_prompt(next);
                     } else {
                         self.status = "Ready".to_string();
                     }
+                }
+                UiEvent::MediaLoaded { path, state } => {
+                    self.media_states.insert(path, state);
                 }
                 UiEvent::TermChunk(snap) => {
                     self.term_screen = Some(snap);
@@ -3107,14 +3214,61 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             block = block.child(rail);
                         }
                     }
-                    if !m.content.is_empty() {
-                        let md = Markdown::new(m.content.clone())
+                    let (body, media) = split_media(&m.content);
+                    if !body.is_empty() {
+                        let md = Markdown::new(body)
                             .key(format!("md-{}-{}", sess.key, m.id))
                             .streaming(is_streaming)
                             .selectable(true)
                             .on_link(|_s: &mut State, url: &str| open_external_url(url))
                             .build(k);
                         block = block.child(md);
+                    }
+                    // `MEDIA:<path>` attachments: the bytes come from the hub (`GET /media`), so
+                    // a screenshot taken on the hub machine lands in the chat as an image.
+                    for (mi, path) in media.iter().enumerate() {
+                        let name = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+                        let key = format!("media-{}-{}-{}", sess.key, m.id, mi);
+                        let loading = row()
+                            .key(key.clone())
+                            .gap(6.0)
+                            .center_y()
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .fill(surface_raised)
+                            .child(shimmer_text(&format!("{key}-sh"), "Chargement de la pièce jointe", LABEL_SM, muted, fg));
+                        match s.media_states.get(path) {
+                            Some(MediaState::Image(px)) => {
+                                block = block.child(
+                                    el()
+                                        .key(key)
+                                        .max_w(420.0)
+                                        .radius(8.0)
+                                        .border(1.0, border)
+                                        .clip_x()
+                                        .pixels_fit(px, rune::SurfaceFit::Fit),
+                                );
+                            }
+                            Some(MediaState::Unsupported) => {
+                                block = block.child(
+                                    row()
+                                        .key(key)
+                                        .gap(6.0)
+                                        .center_y()
+                                        .px(8.0)
+                                        .py(6.0)
+                                        .radius(6.0)
+                                        .fill(surface_raised)
+                                        .border(1.0, border)
+                                        .child(icon(&ic::FOLDER, 14.0).color(muted))
+                                        .child(text(name).font(LABEL_SM).color(fg)),
+                                );
+                            }
+                            _ => {
+                                block = block.child(loading);
+                            }
+                        }
                     }
                     if !is_streaming && m.duration_s > 0.0 {
                         let out_tok = if m.output_tokens > 0 {
@@ -4615,6 +4769,7 @@ fn main() {
                         id: 0,
                         role: "You".to_string(),
                         content: "Run the test suite on macOS and summarize.".to_string(),
+                        media: Vec::new(),
                         tools: Vec::new(),
                         reasoning: String::new(),
                         duration_s: 0.0,
@@ -4625,6 +4780,7 @@ fn main() {
                         id: 1,
                         role: "Hermes".to_string(),
                         content: "### Test Suite Passed\n\nAll unit tests passed on **macOS arm64**:\n\n```sh\n./gradlew :shared:testDebugUnitTest\n# BUILD SUCCESSFUL in 4s\n```".to_string(),
+                        media: Vec::new(),
                         tools: Vec::new(),
                         reasoning: String::new(),
                         duration_s: 2.4,
