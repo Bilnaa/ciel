@@ -517,32 +517,7 @@ fn term_rgb(c: Color) -> hermes_desk_terminal::Rgb {
 
 /// The terminal screen as one `rune::grid` element (caret at the snapshot cursor), the same
 /// layout OpenCode's terminal pane paints, minus scrollback beyond the viewport.
-fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Color) -> El {
-    let m = term_metrics();
-    let mut last = 0usize;
-    for (i, row) in snap.screen_rows.iter().enumerate() {
-        if !row.trimmed_text().trim().is_empty() {
-            last = i + 1;
-        }
-    }
-    if !snap.scrollbar.at_bottom {
-        last = snap.screen_rows.len();
-    }
-    let rows: Vec<Rc<GridRow>> = snap.screen_rows[..last]
-        .iter()
-        .map(|row| Rc::new(term_grid_row(row, &m, sel_color)))
-        .collect();
-    let cell_w = m.cell_w;
-    let cell_h = m.cell_h;
-    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows)
-        .key("panel-term-surface")
-        .w_full()
-        .focusable(true)
-        .on_mount(|_s: &mut State, tx: &mut Tx| {
-            tx.focus("panel-term-surface", false);
-        })
-        .on_key(
-        |s: &mut State, ev: &KeyEvent, tx: &mut Tx| -> bool {
+fn term_view_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let Some(sess) = s.term_session.clone() else { return false };
             // ⌘-chords belong to the app except ⌘C on a selection, which copies like OpenCode's
             // `Bind::CopySelection`.
@@ -578,8 +553,9 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
             drop(sess);
             s.send_term_bytes(&bytes);
             true
-        },
-    ).on_wheel(|s: &mut State, w: rune::WheelEvent, _tx: &mut Tx| -> bool {
+        }
+
+fn term_view_wheel(s: &mut State, w: rune::WheelEvent, _tx: &mut Tx) -> bool {
         let Some(sess) = s.term_session.clone() else { return false };
         if w.dy.abs() < f32::EPSILON && w.dx.abs() < f32::EPSILON {
             return false;
@@ -643,7 +619,30 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
         }
         s.term_screen = Some(core.snapshot());
         true
-    }).on_drag(
+    }
+
+fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Color) -> El {
+    let m = term_metrics();
+    let mut last = 0usize;
+    for (i, row) in snap.screen_rows.iter().enumerate() {
+        if !row.trimmed_text().trim().is_empty() {
+            last = i + 1;
+        }
+    }
+    if !snap.scrollbar.at_bottom {
+        last = snap.screen_rows.len();
+    }
+    let rows: Vec<Rc<GridRow>> = snap.screen_rows[..last]
+        .iter()
+        .map(|row| Rc::new(term_grid_row(row, &m, sel_color)))
+        .collect();
+    let cell_w = m.cell_w;
+    let cell_h = m.cell_h;
+    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows)
+        .key("panel-term-surface")
+        .w_full()
+        .focusable(true)
+        .on_drag(
         move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let Some(sess) = s.term_session.clone() else { return };
             let Some(dims) = s.term_screen.as_ref().map(|sc| (sc.cols, sc.rows)) else { return };
@@ -3714,6 +3713,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .on_layout(|s: &mut State, rect: [f32; 4]| {
                             s.apply_term_size(rect[2], rect[3]);
                         })
+                        // Handlers sit on the viewport, which contains the focusable grid, exactly
+                        // as OpenCode's `attach_viewport_handlers` does: keys bubble up from the
+                        // focused screen element to here.
+                        .on_mount(|_s: &mut State, tx: &mut Tx| {
+                            tx.focus_when_shown("panel-term-surface", false);
+                        })
+                        .on_press(|_s: &mut State, tx: &mut Tx| {
+                            tx.focus("panel-term-surface", false);
+                        })
+                        .on_key(term_view_key)
+                        .on_wheel(term_view_wheel)
                         .child(term_screen_el(snap, k.c.text_accent.alpha(0.30))),
                     None => col().w_full().grow(1.0).min_h(0.0).child(md),
                 };
@@ -4432,6 +4442,13 @@ fn main() {
             s.sessions = vec![new_session_record(Some("mac-3.home-mobile".to_string()))];
             s.active_session = 0;
             s.side_panel = Some(SidePanel::Launcher);
+            s.status = "1 workspace".to_string();
+        }),
+        ("termsh", |s: &mut State| {
+            s.dark_override = Some(true);
+            s.term_cwd = Some("/tmp".to_string());
+            s.side_panel = Some(SidePanel::Terminal);
+            s.ensure_term_session();
             s.status = "1 workspace".to_string();
         }),
         ("term", |s: &mut State| {

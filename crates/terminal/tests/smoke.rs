@@ -45,4 +45,39 @@ fn scrollback_and_selection() {
     assert!(!after.contains("more output"), "viewport jumped: {after}");
     core.scroll(hermes_desk_terminal::ScrollOp::Bottom);
     assert!(screen(&mut core).contains("more output"));
+
+    // Key encoding of a plain typed character (what the panel sends for Key::Text("a")).
+    let ki = hermes_desk_terminal::KeyInput {
+        key: hermes_desk_terminal::GhosttyKey::A,
+        action: hermes_desk_terminal::KeyAction::Press,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        cmd: false,
+        text: Some("a".to_string()),
+        unshifted_codepoint: Some(u32::from('a')),
+    };
+    assert_eq!(core.encode_key(&ki), b"a");
+    let enter = hermes_desk_terminal::KeyInput {
+        key: hermes_desk_terminal::GhosttyKey::Enter,
+        action: hermes_desk_terminal::KeyAction::Press,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        cmd: false,
+        text: None,
+        unshifted_codepoint: Some(u32::from('\r')),
+    };
+    assert_eq!(core.encode_key(&enter), b"\r");
+    let ctrl_c = hermes_desk_terminal::KeyInput {
+        key: hermes_desk_terminal::GhosttyKey::C,
+        action: hermes_desk_terminal::KeyAction::Press,
+        shift: false,
+        ctrl: true,
+        alt: false,
+        cmd: false,
+        text: None,
+        unshifted_codepoint: Some(u32::from('c')),
+    };
+    assert_eq!(core.encode_key(&ctrl_c), vec![0x03]);
 }
