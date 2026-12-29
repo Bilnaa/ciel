@@ -10,8 +10,8 @@ use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
     col, el, icon, row, rule, text, text_input, App, AppSpec, Color, Cursor, Cx, Drag, Easing, El,
-    Family, GridRow, Icon, Key, KeyEvent, LoopSpec, Phase, PointerPress, ScrollSpec, Shadow, Span,
-    TextEdit, TextStyle, Transition, Tx, Waker,
+    Family, GridRow, Icon, Key, KeyEvent, LineCap, LoopSpec, Path, Phase, PointerPress, ScrollSpec,
+    Shadow, Shape, Span, TextEdit, TextStyle, Transition, Tx, Waker,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -2376,64 +2376,145 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
-/// Consumption line of the session header (OpenCode shows the cost and the context in the
-/// header, not under each message): context size of the last request, output tokens and
-/// duration of the last reply. Empty when the session has no reply yet.
-fn session_stats_text(
-    input_tokens: u64,
-    output_tokens: u64,
-    content_len: usize,
-    duration_s: f64,
-) -> String {
-    if duration_s <= 0.0 {
-        return String::new();
-    }
-    let out_tok = if output_tokens > 0 {
-        output_tokens
-    } else {
-        (content_len as u64 / 4).max(1)
+/// Terminal tab label, following OpenCode's (`shell/view/terminal_tab.rs`): `user@host:cwd`
+/// with the home directory shortened to `~` and the host cut to its first label.
+fn terminal_tab_label(cwd: Option<&str>, user: &str, host: &str, home: &str) -> String {
+    let dir = match cwd {
+        Some(d) if !home.is_empty() && d == home => "~".to_string(),
+        Some(d) if !home.is_empty() && d.starts_with(&format!("{home}/")) => {
+            format!("~{}", &d[home.len()..])
+        }
+        Some(d) => d.to_string(),
+        None => "~".to_string(),
     };
-    if input_tokens > 0 {
-        format!(
-            "{} ctx · {} out · {:.1}s",
-            format_tokens(input_tokens),
-            format_tokens(out_tok),
-            duration_s
-        )
-    } else {
-        format!("{} out · {:.1}s", format_tokens(out_tok), duration_s)
-    }
+    format!("{user}@{host}:{dir}")
 }
 
-/// Header of the chat view: the session title on the left, its consumption on the right.
-fn session_header_row(title: &str, stats: &str, fg: Color, muted: Color) -> El {
-    let mut r = row()
-        .key("session-header")
-        .w_full()
-        .max_w(DOCK_MAX_W)
-        .px(24.0)
-        .pt(14.0)
-        .pb(2.0)
-        .gap(12.0)
+/// User, short host name and home directory used by `terminal_tab_label`.
+fn terminal_tab_context() -> (String, String, String) {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "you".to_string());
+    let host = hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .and_then(|h| h.split('.').next().map(str::to_string))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    let home = std::env::var("HOME").unwrap_or_default();
+    (user, host, home)
+}
+
+/// Token total of the last reply that reported usage: what fills the context window, as
+/// OpenCode's header ring counts it (`input + output + reasoning + cache`; Hermes reports the
+/// prompt and the completion, the rest is absent). Output is estimated when unreported.
+fn context_total_tokens(m: &Message) -> u64 {
+    let out = if m.output_tokens > 0 {
+        m.output_tokens
+    } else {
+        (m.content.len() as u64 / 4).max(1)
+    };
+    m.input_tokens.saturating_add(out)
+}
+
+/// Header of the chat view, drawn like OpenCode's (`shell/view/header.rs` and
+/// `header/plugins/context.rs`): the location trigger on the left (workspace badge + name in
+/// muted), a `/` separator, the session title in 13/530; on the right the context ring (16 pt
+/// box, 14 pt view, 1.5 pt stroke) and the token total in 13/440 tabular figures.
+fn session_header_row(
+    ws_name: &str,
+    ws_px: Option<&rune::Pixels>,
+    dark: bool,
+    title: &str,
+    context_tokens: u64,
+    k: &'static rune_kit::Kit,
+) -> El {
+    let kc = k.c;
+    // Location trigger (`shell/view/location.rs::trigger`): 28 tall, px 6, gap 8, radius 6.
+    let trigger = row()
+        .key("session-location")
+        .h(28.0)
+        .px(6.0)
+        .gap(8.0)
         .center_y()
-        .justify_between()
+        .radius(6.0)
+        .shrink()
+        .child(workspace_badge(ws_name, ws_px, dark))
         .child(
-            text(title)
-                .font(opencode_style::UI_MED)
-                .color(fg)
+            text(ws_name)
+                .font(opencode_style::UI)
+                .color(kc.text_muted)
                 .truncate()
                 .shrink()
                 .min_w(0.0),
         );
-    if !stats.is_empty() {
-        r = r.child(
-            text(stats)
-                .font(opencode_style::UI_SMALL)
-                .color(muted)
-                .shrink(),
+    // `SessionHeaderSeparator`: a 13 pt `/` in icon-faint, 1.25 in and 3.16 out.
+    let slash = text("/")
+        .font(opencode_style::UI)
+        .color(kc.icon_faint)
+        .ml(1.25)
+        .mr(3.16);
+    // Title in its own button: 28 tall, px 4, 13/530 on text-base.
+    let title_el = row()
+        .key("session-title")
+        .h(28.0)
+        .px(4.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .child(
+            text(title)
+                .font(opencode_style::UI_MED)
+                .color(kc.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         );
+    let mut bar = row()
+        .key("session-header")
+        .w_full()
+        .h(48.0)
+        .pl(10.0)
+        .pr(10.0)
+        .center_y()
+        .gap(0.0)
+        .child(trigger)
+        .child(slash)
+        .child(title_el)
+        .child(el().grow(1.0));
+    if context_tokens > 0 {
+        // The ring is the track only: Hermes reports no context window, so there is no
+        // percentage to fill the arc with (`compact_progress_circle`, percent 0).
+        let ring = Shape::new().stroke_path(
+            &Path::arc([8.0, 8.0], 6.25, 0.0, std::f32::consts::TAU),
+            1.5,
+            LineCap::Round,
+            kc.layer_04,
+        );
+        let metric_font = TextStyle::new(13.0, 440.0)
+            .lh(20.0)
+            .tracking(-0.04)
+            .features("\"tnum\"");
+        let meter = row()
+            .key("session-context")
+            .h(28.0)
+            .px(6.0)
+            .gap(8.0)
+            .center_y()
+            .shrink()
+            .child(
+                el().key("session-context-ring")
+                    .size(16.0, 16.0)
+                    .shape(ring),
+            )
+            .child(
+                text(format_tokens(context_tokens))
+                    .font(metric_font)
+                    .color(kc.text_faint),
+            );
+        bar = bar.child(meter);
     }
-    r
+    bar
 }
 
 /// OpenCode `sidebar::action_row`: 28pt row, `px(8.0)`, `gap(8.0)`, `radius(6.0)`, icon + label.
@@ -3655,23 +3736,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(16.0)
                 .py(20.0);
             let sess = s.current_session();
-            // Header: session title and its consumption. OpenCode shows the cost and the
-            // context in the header instead of under every message.
-            let header_stats = sess
+            // Header: workspace / session title and the context token total of the last reply.
+            // OpenCode shows the context in the header instead of under every message.
+            let context_tokens = sess
                 .messages
                 .iter()
                 .rev()
                 .find(|m| m.role != "You" && m.duration_s > 0.0)
-                .map(|m| {
-                    session_stats_text(
-                        m.input_tokens,
-                        m.output_tokens,
-                        m.content.len(),
-                        m.duration_s,
-                    )
-                })
-                .unwrap_or_default();
-            let session_header = session_header_row(&sess.title, &header_stats, fg, muted);
+                .map(context_total_tokens)
+                .unwrap_or(0);
+            let ws_info = sess
+                .workspace_id
+                .as_deref()
+                .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid));
+            let ws_name = ws_info
+                .map(|w| w.name.as_str())
+                .or(sess.workspace_id.as_deref())
+                .unwrap_or("No workspace");
+            let ws_px = ws_info.and_then(|w| s.project_icons.get(&w.root).and_then(|o| o.as_ref()));
+            let session_header =
+                session_header_row(ws_name, ws_px, dark, &sess.title, context_tokens, k);
             let last_idx = sess.messages.len().saturating_sub(1);
             for (i, m) in sess.messages.iter().enumerate() {
                 let is_user = m.role == "You";
@@ -4083,7 +4167,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .min_w(0.0)
                 .grow(1.0)
                 .h_full()
-                .child(col().w_full().items_center().px(20.0).child(session_header))
+                .child(session_header)
                 .child(
                     timeline
                         .scroll(ScrollSpec::stick_bottom())
@@ -4548,7 +4632,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             SidePanel::Review => Some((&ic::REVIEW, "Review".to_string())),
             SidePanel::Files => Some((&ic::CODE_LINES, "Open file".to_string())),
             SidePanel::File(f) => Some((&ic::CODE_LINES, f.clone())),
-            SidePanel::Terminal => Some((&ic::CONSOLE, "Terminal".to_string())),
+            // OpenCode's terminal tab reads `user@host:cwd`, home shortened to `~`
+            // (`shell/view/terminal_tab.rs`); the panel has no second tab, so the title is
+            // the working directory rather than a generic label.
+            SidePanel::Terminal => {
+                let (user, host, home) = terminal_tab_context();
+                Some((
+                    &ic::CONSOLE,
+                    terminal_tab_label(s.term_cwd.as_deref(), &user, &host, &home),
+                ))
+            }
         };
 
         let mut strip = row()
@@ -5857,20 +5950,45 @@ mod term_tests {
         );
     }
 
-    /// The session header carries the consumption: context of the last request, output tokens,
-    /// duration. No reply yet means no statistics line.
+    /// The header ring counts the context like OpenCode's: prompt + completion of the last
+    /// step, the completion estimated from the reply length when unreported.
     #[test]
-    fn session_header_stats_read_like_the_metrics_line() {
-        assert_eq!(session_stats_text(0, 0, 10, 0.0), "");
+    fn session_context_total_adds_prompt_and_completion() {
+        let msg = |content: &str, input_tokens: u64, output_tokens: u64| Message {
+            id: 1,
+            role: "Hermes".to_string(),
+            content: content.to_string(),
+            media: Vec::new(),
+            tools: Vec::new(),
+            reasoning: String::new(),
+            duration_s: 1.0,
+            output_tokens,
+            input_tokens,
+        };
+        assert_eq!(context_total_tokens(&msg("x", 4200, 118)), 4318);
+        assert_eq!(context_total_tokens(&msg("", 4200, 118)), 4318);
+        // No output tokens reported: estimated from the reply length (4 chars per token).
+        assert_eq!(context_total_tokens(&msg(&"a".repeat(800), 500, 0)), 700);
+    }
+
+    /// The terminal tab reads like OpenCode's: `user@host:cwd`, home shortened to `~`.
+    #[test]
+    fn terminal_tab_label_reads_like_opencode() {
         assert_eq!(
-            session_stats_text(4200, 118, 400, 2.4),
-            "4.2k ctx · 118 out · 2.4s"
+            terminal_tab_label(Some("/home/you/dev/app/src"), "you", "host", "/home/you"),
+            "you@host:~/dev/app/src"
         );
-        assert_eq!(session_stats_text(0, 118, 400, 2.4), "118 out · 2.4s");
-        // No output tokens reported: estimated from the reply length.
         assert_eq!(
-            session_stats_text(500, 0, 800, 1.0),
-            "500 ctx · 200 out · 1.0s"
+            terminal_tab_label(Some("/home/you"), "you", "host", "/home/you"),
+            "you@host:~"
+        );
+        assert_eq!(
+            terminal_tab_label(None, "you", "host", "/home/you"),
+            "you@host:~"
+        );
+        assert_eq!(
+            terminal_tab_label(Some("/tmp"), "you", "host", "/home/you"),
+            "you@host:/tmp"
         );
     }
 }
