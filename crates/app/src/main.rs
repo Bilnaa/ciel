@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -8,9 +9,9 @@ use hermes_desk_core::config::Config;
 use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, Easing, El, Icon, Key, KeyEvent, LoopSpec, Phase,
-    ScrollSpec, Shadow, PointerPress, TextEdit, TextStyle, Transition, Tx, Waker, col, el, icon,
-    row, rule, text, text_input,
+    App, AppSpec, Color, Cursor, Cx, Drag, Easing, El, Family, GridRow, Icon, Key, KeyEvent,
+    LoopSpec, Phase, ScrollSpec, Shadow, PointerPress, Span, TextEdit, TextStyle, Transition, Tx,
+    Waker, col, el, icon, row, rule, text, text_input,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -170,7 +171,7 @@ enum UiEvent {
     },
     ChatError(String),
     TermOutput { cmd: String, output: String, exit_code: i32 },
-    TermChunk(String),
+    TermChunk(Arc<hermes_desk_terminal::TerminalSnapshot>),
 }
 
 /// One interactive shell hosted in a real PTY (`portable-pty`), the way OpenCode's terminal
@@ -185,6 +186,158 @@ struct TermSession {
 /// Rows/cols requested for the panel's PTY and VT parser.
 const TERM_ROWS: u16 = 40;
 const TERM_COLS: u16 = 120;
+
+/// Terminal cell metrics, ported from OpenCode `features/terminal-surface/src/grid/metrics.rs`:
+/// the monospace advance rounded to whole points is the cell width, the style's line height the
+/// cell height, and the tracking bridges the gap between the face's advance and the cell.
+struct TermMetrics {
+    style: TextStyle,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+fn term_metrics() -> TermMetrics {
+    let mut base = TextStyle::new(12.0, 400.0).lh(16.0);
+    base.family = Family::Mono;
+    base.features = "'calt' 0, 'liga' 0";
+    let advance = rune::text::ascii_metrics(base)
+        .map(|(adv, _, _)| adv[(b'M' - 0x20) as usize])
+        .filter(|a| *a > 1.0)
+        .unwrap_or(base.size * 0.6);
+    let cell_w = advance.round().max(1.0);
+    let cell_h = base.line_px();
+    TermMetrics { style: base.tracking(cell_w - advance), cell_w, cell_h }
+}
+
+fn term_color(c: hermes_desk_terminal::Rgb) -> Color {
+    Color::srgb_u8(c.r, c.g, c.b)
+}
+
+/// Monospace-safe glyphs sit in the shaped line; everything else (wide CJK, emoji, box drawing)
+/// is pinned to its column as its own cell so a fallback font cannot shift the columns after it.
+fn term_grid_safe_monospaced(ch: Option<char>) -> bool {
+    let Some(ch) = ch else { return false };
+    ch.is_ascii_graphic() || ch == ' ' || ('\u{00A0}'..='\u{024F}').contains(&ch)
+}
+
+/// One terminal row to one `Rune::GridRow`, ported from OpenCode
+/// `features/terminal-surface/src/grid/rows.rs` (`grid_row`); vector art (strikethrough, curly
+/// underlines) is left out, spans, fills, pinned cells and bold/italic/underline kept.
+fn term_grid_row(row: &hermes_desk_terminal::TerminalRow, m: &TermMetrics) -> GridRow {
+    use hermes_desk_terminal::{CellFlags, RenderedCell, UnderlineKind};
+    let text_end = row
+        .cells
+        .iter()
+        .rposition(|cell| {
+            !cell.flags.contains(CellFlags::WIDE_SPACER_TAIL)
+                && !cell.flags.contains(CellFlags::INVISIBLE)
+                && cell.width == 1
+                && cell
+                    .grapheme
+                    .single_char()
+                    .is_some_and(|ch| ch != ' ' && term_grid_safe_monospaced(Some(ch)))
+        })
+        .map_or(0, |i| i + 1);
+    let mut line_text = String::with_capacity(text_end);
+    let mut line_spans: Vec<Span> = Vec::new();
+    let mut pinned: Vec<(u16, u16, String, TextStyle, Color)> = Vec::new();
+    for (idx, cell) in row.cells.iter().enumerate() {
+        let RenderedCell { flags, .. } = cell;
+        let col_idx = idx as u16;
+        if flags.contains(CellFlags::WIDE_SPACER_TAIL) || flags.contains(CellFlags::INVISIBLE) {
+            if idx < text_end {
+                line_text.push(' ');
+            }
+            continue;
+        }
+        let mut fg = term_color(cell.fg);
+        if flags.contains(CellFlags::FAINT) {
+            fg = fg.alpha(0.55);
+        }
+        let single = cell.grapheme.single_char();
+        if cell.width != 1 || !term_grid_safe_monospaced(single) {
+            if idx < text_end {
+                line_text.push(' ');
+            }
+            if !cell.grapheme.is_empty() && single != Some(' ') {
+                let mut cell_style = m.style;
+                if flags.contains(CellFlags::BOLD) {
+                    cell_style.weight = 700.0;
+                }
+                if flags.contains(CellFlags::ITALIC) {
+                    cell_style.italic = true;
+                }
+                pinned.push((col_idx, u16::from(cell.width.max(1)), row.cell_string(cell), cell_style, fg));
+            }
+            continue;
+        }
+        if idx >= text_end {
+            continue;
+        }
+        let byte_start = line_text.len();
+        line_text.push(single.unwrap_or(' '));
+        let byte_end = line_text.len();
+        let weight = flags.contains(CellFlags::BOLD).then_some(700.0);
+        let italic = flags.contains(CellFlags::ITALIC);
+        let underline = (cell.underline == UnderlineKind::Single)
+            .then(|| cell.underline_color.map_or(fg, term_color));
+        let extends = match line_spans.last() {
+            Some(last) => {
+                last.end as usize == byte_start
+                    && last.color == Some(fg)
+                    && last.weight == weight
+                    && last.italic == italic
+                    && last.underline == underline
+            }
+            None => false,
+        };
+        if extends {
+            if let Some(last) = line_spans.last_mut() {
+                last.end = byte_end as u32;
+            }
+        } else {
+            let mut sp = Span::new(byte_start, byte_end).color(fg);
+            sp.weight = weight;
+            sp.italic = italic;
+            sp.underline = underline;
+            line_spans.push(sp);
+        }
+    }
+    let mut out = GridRow::new(line_text, line_spans, m.style).wraps(row.wrapped);
+    for span in &*row.bg_spans {
+        if let Some(bg) = span.color {
+            out = out.fill(span.start_col, span.end_col, term_color(bg));
+        }
+    }
+    for (col, width, txt, style, fg) in pinned {
+        out = out.cell(col, width, txt, style, fg);
+    }
+    out
+}
+
+/// The terminal screen as one `rune::grid` element (caret at the snapshot cursor), the same
+/// layout OpenCode's terminal pane paints, minus scrollback beyond the viewport.
+fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot) -> El {
+    let m = term_metrics();
+    let mut last = 0usize;
+    for (i, row) in snap.screen_rows.iter().enumerate() {
+        if !row.trimmed_text().trim().is_empty() {
+            last = i + 1;
+        }
+    }
+    let rows: Vec<Rc<GridRow>> = snap.screen_rows[..last]
+        .iter()
+        .map(|row| Rc::new(term_grid_row(row, &m)))
+        .collect();
+    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows).w_full();
+    let cursor_row = snap.cursor.row as usize;
+    if snap.cursor.visible && snap.cursor.in_viewport && cursor_row < last {
+        g = g
+            .grid_caret(snap.cursor.col, snap.cursor.row)
+            .grid_caret_color(term_color(snap.cursor_color));
+    }
+    g
+}
 
 /// The user's login shell. GUI-launched apps on macOS can carry SHELL=/bin/sh, which yields a
 /// POSIX-mode bash 3.2 prompt ("sh-3.2$") instead of the shell the user actually runs, so zsh is
@@ -250,24 +403,12 @@ fn spawn_term_session(
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let chunk = {
+                    let snap = {
                         let Ok(mut core) = vt.lock() else { break };
                         core.feed(&buf[..n]);
-                        let snap = core.snapshot();
-                        let rows = snap.rows as usize;
-                        let mut out = String::new();
-                        for i in 0..rows {
-                            if i > 0 {
-                                out.push('\n');
-                            }
-                            out.push_str(snap.line_text(i));
-                        }
-                        out.trim_end().to_string()
+                        core.snapshot()
                     };
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if tx.send(UiEvent::TermChunk(chunk)).is_err() {
+                    if tx.send(UiEvent::TermChunk(snap)).is_err() {
                         break;
                     }
                     if let Ok(g) = waker.lock() {
@@ -318,6 +459,7 @@ struct State {
     panel_files: Vec<String>,
     term_input: TextEdit,
     term_output: String,
+    term_screen: Option<Arc<hermes_desk_terminal::TerminalSnapshot>>,
     term_running: bool,
     term_cwd: Option<String>,
     term_session: Option<Arc<TermSession>>,
@@ -411,6 +553,7 @@ impl State {
             panel_files: Vec::new(),
             term_input: TextEdit::new(""),
             term_output: String::new(),
+            term_screen: None,
             term_running: false,
             term_cwd: None,
             term_session: None,
@@ -608,6 +751,7 @@ impl State {
                 Ok(sess) => {
                     self.term_session = Some(Arc::new(sess));
                     self.term_output.clear();
+                    self.term_screen = None;
                 }
                 Err(e) => {
                     self.term_output.push_str(&format!("Cannot start shell: {e}\n"));
@@ -1179,17 +1323,8 @@ impl State {
                         self.status = "Ready".to_string();
                     }
                 }
-                UiEvent::TermChunk(screen) => {
-                    let mut text = screen.trim_end().to_string();
-                    if text.len() > 80_000 {
-                        let cut = text.len() - 60_000;
-                        let cut = match text[cut..].find('\n') {
-                            Some(i) => cut + i + 1,
-                            None => cut,
-                        };
-                        text = text[cut..].to_string();
-                    }
-                    self.term_output = text;
+                UiEvent::TermChunk(snap) => {
+                    self.term_screen = Some(snap);
                 }
                 UiEvent::TermOutput { cmd, output, exit_code } => {
                     self.term_running = false;
@@ -3122,6 +3257,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     format!("```sh\n{}\n```", s.term_output.trim_end())
                 };
                 let md = Markdown::new(out_md).key("panel-term-md").selectable(true).build(k);
+                let term_view = match s.term_screen.as_ref() {
+                    Some(snap) => col()
+                        .key("panel-term-grid")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .fill(term_color(snap.bg))
+                        .radius(8.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .clip_soft(8.0)
+                        .child(term_screen_el(snap)),
+                    None => col().w_full().grow(1.0).min_h(0.0).child(md),
+                };
                 let term_input = text_input(&s.term_input, LABEL_SM)
                     .key("panel-term-input")
                     .placeholder("Shell command...", muted)
@@ -3156,7 +3305,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .px(12.0)
                             .pt(4.0)
                             .pb(8.0)
-                            .child(md)
+                            .child(term_view)
                             .scroll(ScrollSpec { stick_bottom: true }),
                     )
                     .child(el().w_full().px(12.0).pb(12.0).child(prompt_bar))
@@ -3827,16 +3976,10 @@ fn main() {
                 hermes_desk_terminal::TerminalTheme::opencode_dark(),
             )
             .expect("vt core");
-            core.feed(b"/Users/nabil\r\n% ls -la\r\n\x1b[36mfile\x1b[0m   readme.md\r\n% ");
-            let snap = core.snapshot();
-            let mut out = String::new();
-            for i in 0..snap.rows as usize {
-                if i > 0 {
-                    out.push('\n');
-                }
-                out.push_str(snap.line_text(i));
-            }
-            s.term_output = out.trim_end().to_string();
+            core.feed(
+                b"\x1b[38;5;213mnabil\x1b[0m \x1b[38;5;204m\xe3\x83\x84\x1b[0m  \x1b[38;5;81m~/dev/nayoka\x1b[0m \x1b[38;5;246m\xe6\x9e\x9d :main\x1b[0m\r\n\x1b[38;5;204m\xe2\x9d\xaf\x1b[0m \x1b[38;5;114msh\x1b[0m\r\nsh-3.2$ ",
+            );
+            s.term_screen = Some(core.snapshot());
             s.status = "1 workspace".to_string();
         }),
         ("newws", |s: &mut State| {
