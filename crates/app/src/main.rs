@@ -2376,6 +2376,66 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
+/// Consumption line of the session header (OpenCode shows the cost and the context in the
+/// header, not under each message): context size of the last request, output tokens and
+/// duration of the last reply. Empty when the session has no reply yet.
+fn session_stats_text(
+    input_tokens: u64,
+    output_tokens: u64,
+    content_len: usize,
+    duration_s: f64,
+) -> String {
+    if duration_s <= 0.0 {
+        return String::new();
+    }
+    let out_tok = if output_tokens > 0 {
+        output_tokens
+    } else {
+        (content_len as u64 / 4).max(1)
+    };
+    if input_tokens > 0 {
+        format!(
+            "{} ctx · {} out · {:.1}s",
+            format_tokens(input_tokens),
+            format_tokens(out_tok),
+            duration_s
+        )
+    } else {
+        format!("{} out · {:.1}s", format_tokens(out_tok), duration_s)
+    }
+}
+
+/// Header of the chat view: the session title on the left, its consumption on the right.
+fn session_header_row(title: &str, stats: &str, fg: Color, muted: Color) -> El {
+    let mut r = row()
+        .key("session-header")
+        .w_full()
+        .max_w(DOCK_MAX_W)
+        .px(24.0)
+        .pt(14.0)
+        .pb(2.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(title)
+                .font(opencode_style::UI_MED)
+                .color(fg)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    if !stats.is_empty() {
+        r = r.child(
+            text(stats)
+                .font(opencode_style::UI_SMALL)
+                .color(muted)
+                .shrink(),
+        );
+    }
+    r
+}
+
 /// OpenCode `sidebar::action_row`: 28pt row, `px(8.0)`, `gap(8.0)`, `radius(6.0)`, icon + label.
 #[allow(clippy::too_many_arguments)]
 fn action_row(
@@ -3595,6 +3655,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(16.0)
                 .py(20.0);
             let sess = s.current_session();
+            // Header: session title and its consumption. OpenCode shows the cost and the
+            // context in the header instead of under every message.
+            let header_stats = sess
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role != "You" && m.duration_s > 0.0)
+                .map(|m| {
+                    session_stats_text(
+                        m.input_tokens,
+                        m.output_tokens,
+                        m.content.len(),
+                        m.duration_s,
+                    )
+                })
+                .unwrap_or_default();
+            let session_header = session_header_row(&sess.title, &header_stats, fg, muted);
             let last_idx = sess.messages.len().saturating_sub(1);
             for (i, m) in sess.messages.iter().enumerate() {
                 let is_user = m.role == "You";
@@ -3788,32 +3865,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 block = block.child(loading);
                             }
                         }
-                    }
-                    if !is_streaming && m.duration_s > 0.0 {
-                        let out_tok = if m.output_tokens > 0 {
-                            m.output_tokens
-                        } else {
-                            (m.content.len() as u64 / 4).max(1)
-                        };
-                        let tps = (out_tok as f64 / m.duration_s.max(0.05)).round() as u64;
-                        let meta = if m.input_tokens > 0 {
-                            format!(
-                                "{:.1}s · {} tok/s · {} in / {} out",
-                                m.duration_s,
-                                tps,
-                                format_tokens(m.input_tokens),
-                                format_tokens(out_tok),
-                            )
-                        } else {
-                            format!("{:.1}s · ~{} tok/s", m.duration_s, tps)
-                        };
-                        block = block.child(
-                            row()
-                                .key(format!("meta-{}-{}", sess.key, m.id))
-                                .w_full()
-                                .pt(2.0)
-                                .child(text(meta).font(LABEL_SM).color(muted.alpha(0.75))),
-                        );
                     }
                     msg_list = msg_list.child(block);
                 }
@@ -4032,6 +4083,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .min_w(0.0)
                 .grow(1.0)
                 .h_full()
+                .child(col().w_full().items_center().px(20.0).child(session_header))
                 .child(
                     timeline
                         .scroll(ScrollSpec::stick_bottom())
@@ -5613,7 +5665,7 @@ fn main() {
                 name: "mac-3.home-mobile".to_string(),
                 host: "Mac".to_string(),
                 os: "macos".to_string(),
-                root: "/Users/nabil/mobile".to_string(),
+                root: "/Users/you/mobile".to_string(),
                 read_only: false,
                 no_exec: false,
                 last_seen: 0.0,
@@ -5642,7 +5694,7 @@ fn main() {
             )
             .expect("vt core");
             core.feed(
-                b"\x1b[38;5;213mnabil\x1b[0m \x1b[38;5;204m\xe3\x83\x84\x1b[0m  \x1b[38;5;81m~/dev/nayoka\x1b[0m \x1b[38;5;246m\xe6\x9e\x9d :main\x1b[0m\r\n\x1b[38;5;204m\xe2\x9d\xaf\x1b[0m \x1b[38;5;114msh\x1b[0m\r\nsh-3.2$ ",
+                b"\x1b[38;5;213mdev\x1b[0m \x1b[38;5;204m\xe3\x83\x84\x1b[0m  \x1b[38;5;81m~/dev/project\x1b[0m \x1b[38;5;246m\xe6\x9e\x9d :main\x1b[0m\r\n\x1b[38;5;204m\xe2\x9d\xaf\x1b[0m \x1b[38;5;114msh\x1b[0m\r\nsh-3.2$ ",
             );
             s.term_screen = Some(core.snapshot());
             s.status = "1 workspace".to_string();
@@ -5668,18 +5720,18 @@ fn main() {
             s.dark_override = Some(true);
             s.workspaces = vec![
                 WorkspaceInfo {
-                    id: "mac-mejiro".to_string(),
-                    name: "Mejiro".to_string(),
+                    id: "mac-project".to_string(),
+                    name: "project".to_string(),
                     host: "MacBook Pro".to_string(),
                     os: "macos".to_string(),
-                    root: "/Users/nabil/dev/Mejiro".to_string(),
+                    root: "/Users/you/dev/project".to_string(),
                     read_only: false,
                     no_exec: false,
                     last_seen: 0.0,
                 },
                 WorkspaceInfo {
-                    id: "wsl-sada".to_string(),
-                    name: "sada".to_string(),
+                    id: "wsl-project".to_string(),
+                    name: "project".to_string(),
                     host: "WSL".to_string(),
                     os: "linux".to_string(),
                     root: "/home/someone/dev/project".to_string(),
@@ -5692,14 +5744,14 @@ fn main() {
                     name: "hermes-desk".to_string(),
                     host: "MacBook Pro".to_string(),
                     os: "macos".to_string(),
-                    root: "/Users/nabil/dev/hermes-desk".to_string(),
+                    root: "/Users/you/dev/hermes-desk".to_string(),
                     read_only: false,
                     no_exec: false,
                     last_seen: 0.0,
                 },
             ];
-            s.active_workspace = Some("mac-mejiro".to_string());
-            s.sessions = vec![new_session_record(Some("mac-mejiro".to_string()))];
+            s.active_workspace = Some("mac-project".to_string());
+            s.sessions = vec![new_session_record(Some("mac-project".to_string()))];
             s.active_session = 0;
             s.picker_open = true;
             s.status = "3 workspaces".to_string();
@@ -5802,6 +5854,23 @@ mod term_tests {
         assert_eq!(
             activity_clauses(&[step("patch")]),
             vec![("Edited", "1 file".to_string())]
+        );
+    }
+
+    /// The session header carries the consumption: context of the last request, output tokens,
+    /// duration. No reply yet means no statistics line.
+    #[test]
+    fn session_header_stats_read_like_the_metrics_line() {
+        assert_eq!(session_stats_text(0, 0, 10, 0.0), "");
+        assert_eq!(
+            session_stats_text(4200, 118, 400, 2.4),
+            "4.2k ctx · 118 out · 2.4s"
+        );
+        assert_eq!(session_stats_text(0, 118, 400, 2.4), "118 out · 2.4s");
+        // No output tokens reported: estimated from the reply length.
+        assert_eq!(
+            session_stats_text(500, 0, 800, 1.0),
+            "500 ctx · 200 out · 1.0s"
         );
     }
 }
