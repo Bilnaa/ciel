@@ -3240,10 +3240,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .child(shimmer_text(&format!("{key}-sh"), "Chargement de la pièce jointe", LABEL_SM, muted, fg));
                         match s.media_states.get(path) {
                             Some(MediaState::Image(px)) => {
+                                // `pixels_fit` needs an explicit box (the badge passes 20x20);
+                                // size it from the bitmap, capped at 420 pt wide.
+                                let (iw, ih) = px.size();
+                                let scale = (420.0 / iw.max(1) as f32).min(1.0);
+                                let w = (iw as f32 * scale).max(1.0);
+                                let h = (ih as f32 * scale).max(1.0);
                                 block = block.child(
                                     el()
                                         .key(key)
-                                        .max_w(420.0)
+                                        .size(w, h)
                                         .radius(8.0)
                                         .border(1.0, border)
                                         .clip_x()
