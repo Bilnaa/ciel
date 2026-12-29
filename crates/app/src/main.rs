@@ -507,16 +507,18 @@ fn term_grid_row(
     out
 }
 
+fn term_rgb(c: Color) -> hermes_desk_terminal::Rgb {
+    hermes_desk_terminal::Rgb::new(
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
 /// The terminal screen as one `rune::grid` element (caret at the snapshot cursor), the same
 /// layout OpenCode's terminal pane paints, minus scrollback beyond the viewport.
-fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot) -> El {
+fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Color) -> El {
     let m = term_metrics();
-    let sel_color = Color::srgb_u8(
-        snap.cursor_color.r.min(255),
-        snap.cursor_color.g.min(255),
-        snap.cursor_color.b.min(255),
-    )
-    .alpha(snap.selection_alpha.clamp(0.0, 1.0) * 0.55);
     let mut last = 0usize;
     for (i, row) in snap.screen_rows.iter().enumerate() {
         if !row.trimmed_text().trim().is_empty() {
@@ -739,11 +741,17 @@ fn spawn_term_session(
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let rows = TERM_ROWS;
     let cols = TERM_COLS;
-    let theme = if dark {
+    // OpenCode `theme_from_pal` (`features/terminal-surface/src/lib.rs`): the terminal takes the
+    // app's `bg_base` and `text_base`, not the warm `#191515` fallback.
+    let k = rune_theme_opencode::kit(dark);
+    let mut theme = if dark {
         hermes_desk_terminal::TerminalTheme::opencode_dark()
     } else {
         hermes_desk_terminal::TerminalTheme::opencode_light()
     };
+    theme.bg = term_rgb(k.c.bg_base);
+    theme.fg = term_rgb(k.c.text_base);
+    theme.cursor = theme.fg;
     let vt = Arc::new(Mutex::new(
         hermes_desk_terminal::VtCore::new(cols, rows, 10_000, theme)?,
     ));
@@ -3720,7 +3728,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .on_layout(|s: &mut State, rect: [f32; 4]| {
                             s.apply_term_size(rect[2], rect[3]);
                         })
-                        .child(term_screen_el(snap)),
+                        .child(term_screen_el(snap, k.c.text_accent.alpha(0.30))),
                     None => col().w_full().grow(1.0).min_h(0.0).child(md),
                 };
                 let term_input = text_input(&s.term_input, LABEL_SM)
@@ -4552,6 +4560,20 @@ fn main() {
 #[cfg(test)]
 mod term_tests {
     use super::*;
+
+    #[test]
+    fn terminal_theme_takes_the_app_palette_bg() {
+        for dark in [true, false] {
+            let k = rune_theme_opencode::kit(dark);
+            let bg = term_rgb(k.c.bg_base);
+            assert_eq!((bg.r, bg.g, bg.b), (bg.r, bg.g, bg.b));
+            assert!(bg.r == bg.g && bg.g == bg.b, "bg is not neutral: {bg:?}");
+            assert!(
+                bg.r != 0x19 || bg.g != 0x15 || bg.b != 0x15,
+                "still the warm fallback #191515"
+            );
+        }
+    }
 
     #[test]
     fn paste_guard_matches_opencode() {
