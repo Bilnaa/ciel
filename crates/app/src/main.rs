@@ -534,7 +534,14 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
         .collect();
     let cell_w = m.cell_w;
     let cell_h = m.cell_h;
-    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows).w_full().focusable(true).on_key(
+    let mut g = rune::grid(snap.cols, m.cell_w, m.cell_h, rows)
+        .key("panel-term-surface")
+        .w_full()
+        .focusable(true)
+        .on_mount(|_s: &mut State, tx: &mut Tx| {
+            tx.focus("panel-term-surface", false);
+        })
+        .on_key(
         |s: &mut State, ev: &KeyEvent, tx: &mut Tx| -> bool {
             let Some(sess) = s.term_session.clone() else { return false };
             // ⌘-chords belong to the app except ⌘C on a selection, which copies like OpenCode's
@@ -820,7 +827,6 @@ struct State {
     side_panel: Option<SidePanel>,
     panel_body: String,
     panel_files: Vec<String>,
-    term_input: TextEdit,
     term_output: String,
     term_screen: Option<Arc<hermes_desk_terminal::TerminalSnapshot>>,
     term_sel_anchor: Option<hermes_desk_terminal::GridPoint>,
@@ -918,7 +924,6 @@ impl State {
             side_panel: None,
             panel_body: String::new(),
             panel_files: Vec::new(),
-            term_input: TextEdit::new(""),
             term_output: String::new(),
             term_screen: None,
             term_sel_anchor: None,
@@ -1205,25 +1210,6 @@ impl State {
             Err(_) => return,
         };
         self.send_term_bytes(&bytes);
-    }
-
-    fn run_term_cmd(&mut self) {
-        let cmd = self.term_input.text.clone();
-        if cmd.trim().is_empty() {
-            return;
-        }
-        self.term_input = TextEdit::new("");
-        if !self.ensure_term_session() {
-            return;
-        }
-        if let Some(sess) = self.term_session.as_ref() {
-            let line = format!("{cmd}\n");
-            if let Ok(mut w) = sess.writer.lock() {
-                use std::io::Write;
-                let _ = w.write_all(line.as_bytes());
-                let _ = w.flush();
-            }
-        }
     }
 
     fn close_session(&mut self, idx: usize) {
@@ -3731,28 +3717,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(term_screen_el(snap, k.c.text_accent.alpha(0.30))),
                     None => col().w_full().grow(1.0).min_h(0.0).child(md),
                 };
-                let term_input = text_input(&s.term_input, LABEL_SM)
-                    .key("panel-term-input")
-                    .placeholder("Shell command...", muted)
-                    .color(fg)
-                    .single_line()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .clip_x()
-                    .on_edit(|s: &mut State| &mut s.term_input)
-                    .on_submit(|s: &mut State, _| s.run_term_cmd());
-                let prompt_bar = row()
-                    .w_full()
-                    .h(36.0)
-                    .px(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .fill(surface_raised)
-                    .border(1.0, border)
-                    .radius(8.0)
-                    .child(text("$").font(LABEL).color(muted))
-                    .child(term_input);
                 let mut term_col = col()
                     .w_full()
                     .grow(1.0)
@@ -3813,7 +3777,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     );
                 }
                 term_col
-                    .child(el().w_full().pb(4.0).child(prompt_bar))
             }
             SidePanel::Files => {
                 let mut list = col().key("panel-files").w_full().gap(1.0).px(8.0).pt(4.0).pb(8.0);
