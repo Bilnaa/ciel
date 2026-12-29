@@ -59,6 +59,14 @@ Every route requires `Authorization: Bearer <token>` except `/health`.
 - For `hermes-desk-terminal`: `zig` 0.17 or a warm cache; `build.rs` downloads and builds `libghostty-vt` once, or uses `GHOSTTY_VT_LIB=/path/libghostty-vt.a`.
 - For the application: macOS (the client targets macOS; Windows and Linux are untested).
 
+## Downloads
+
+Prebuilt files are attached to each [release](https://github.com/Bilnaa/hermes-desk/releases):
+
+- `Hermes-Desk-<version>-macos-arm64.zip` — the application bundle (`Hermes Desk.app`). Signed ad hoc, not notarised: on another Mac, right-click it and choose **Open** on first launch, or run `xattr -dr com.apple.quarantine "Hermes Desk.app"`.
+- `hermes-desk-<version>-macos-arm64` and `hermes-desk-<version>-linux-x86_64` — the CLI (`serve`, `mcp`, `connect`, `config`).
+- `SHA256SUMS` — checksums of the three files above.
+
 ## Building
 
 ```sh
@@ -66,6 +74,9 @@ cargo build --release                 # all four crates
 cargo build --release -p hermes-desk-cli
 cargo build --release -p hermes-desk-app
 cargo test --workspace
+
+scripts/build_macos_app.sh            # macOS: assemble build/macos/Hermes Desk.app (version from Cargo.toml)
+scripts/build_macos_app.sh --install  # ... and copy it to /Applications, then open it
 ```
 
 ## Configuration
