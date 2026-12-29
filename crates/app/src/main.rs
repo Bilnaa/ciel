@@ -157,6 +157,8 @@ struct State {
     term_running: bool,
     term_cwd: Option<String>,
     context_menu: Option<(f32, f32, ContextMenuTarget)>,
+    selected_sessions: std::collections::HashSet<usize>,
+    selection_anchor: Option<usize>,
     status: String,
     rx: Receiver<UiEvent>,
     tx: Sender<UiEvent>,
@@ -236,6 +238,8 @@ impl State {
             term_running: false,
             term_cwd: None,
             context_menu: None,
+            selected_sessions: std::collections::HashSet::new(),
+            selection_anchor: None,
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
             } else {
@@ -466,15 +470,80 @@ cd: no such directory: {target}
             return;
         }
         self.sessions.remove(idx);
+        self.selected_sessions.clear();
+        self.selection_anchor = None;
         if self.active_session >= self.sessions.len() {
             self.active_session = self.sessions.len() - 1;
         }
         self.persist();
     }
 
+    fn close_selected_sessions(&mut self) {
+        if self.selected_sessions.is_empty() {
+            return;
+        }
+        let mut to_remove: Vec<usize> = self
+            .selected_sessions
+            .iter()
+            .copied()
+            .filter(|&i| i < self.sessions.len())
+            .collect();
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        // Keep at least one session
+        if to_remove.len() >= self.sessions.len() {
+            to_remove.pop();
+        }
+        for idx in to_remove.into_iter().rev() {
+            self.sessions.remove(idx);
+        }
+        self.selected_sessions.clear();
+        self.selection_anchor = None;
+        if self.active_session >= self.sessions.len() {
+            self.active_session = self.sessions.len().saturating_sub(1);
+        }
+        self.persist();
+    }
+
+    fn click_session(&mut self, idx: usize, shift: bool, cmd: bool) {
+        if shift {
+            let anchor = self.selection_anchor.unwrap_or(self.active_session);
+            let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+            self.selected_sessions.clear();
+            for i in lo..=hi {
+                if i < self.sessions.len() {
+                    self.selected_sessions.insert(i);
+                }
+            }
+            self.selection_anchor = Some(anchor);
+        } else if cmd {
+            if self.selected_sessions.is_empty() {
+                self.selected_sessions.insert(self.active_session);
+            }
+            if !self.selected_sessions.remove(&idx) {
+                self.selected_sessions.insert(idx);
+            }
+            self.selection_anchor = Some(idx);
+        } else {
+            self.selected_sessions.clear();
+            self.selection_anchor = Some(idx);
+            self.active_session = idx;
+            self.tab = Tab::Chat;
+            if let Some(wid) = self.sessions[idx].workspace_id.clone() {
+                self.active_workspace = Some(wid);
+            }
+            self.persist();
+        }
+    }
+
     fn handle_key(&mut self, ev: &KeyEvent) -> bool {
         if ev.key == Key::Escape && self.context_menu.is_some() {
             self.context_menu = None;
+            return true;
+        }
+        if ev.key == Key::Escape && !self.selected_sessions.is_empty() {
+            self.selected_sessions.clear();
+            self.selection_anchor = None;
             return true;
         }
         if ev.mods.ctrl && ev.mods.cmd {
@@ -1640,6 +1709,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut tab_strip = row().key("hd-session-tabs").gap(4.0).center_y();
     for (idx, sess) in s.sessions.iter().take(6).enumerate() {
         let is_active = idx == s.active_session && s.tab == Tab::Chat;
+        let is_multi = s.selected_sessions.contains(&idx);
         let ws_info = sess
             .workspace_id
             .as_deref()
@@ -1660,20 +1730,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .radius(6.0)
             .hover(hover_bg)
             .press(pressed_bg)
-            .on_press(move |s: &mut State| {
-                s.active_session = idx;
-                s.tab = Tab::Chat;
-                if let Some(wid) = s.sessions[idx].workspace_id.clone() {
-                    s.active_workspace = Some(wid);
-                }
-                s.persist();
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let m = tx.mods();
+                s.click_session(idx, m.shift, m.cmd || m.ctrl);
             })
             .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                 s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
             })
             .child(workspace_badge(ws_label, ws_px, dark))
             .child(text(short_title).font(LABEL_SM).color(if is_active { fg } else { muted }));
-        if is_active {
+        if is_multi {
+            let accent = Color::srgb_u8(99, 102, 241);
+            tab_el = tab_el.fill(accent.alpha(0.20)).border(1.0, accent.alpha(0.65));
+        } else if is_active {
             tab_el = tab_el.fill(surface_raised).border(1.0, border);
         }
         tab_strip = tab_strip.child(tab_el);
@@ -1737,9 +1806,54 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     let mut sess_list = col().key("sess-list").gap(2.0).w_full();
+    if s.selected_sessions.len() > 1 {
+        let accent = Color::srgb_u8(99, 102, 241);
+        let bulk_bar = row()
+            .key("sess-bulk-bar")
+            .w_full()
+            .h(26.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .fill(accent.alpha(0.16))
+            .border(1.0, accent.alpha(0.45))
+            .child(
+                text(format!("{} selected", s.selected_sessions.len()))
+                    .font(BADGE)
+                    .color(fg)
+                    .grow(1.0),
+            )
+            .child(
+                el().key("bulk-close")
+                    .role("button")
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .hover(hover_bg)
+                    .on_press(|s: &mut State| s.close_selected_sessions())
+                    .child(text("Delete").font(BADGE).color(Color::srgb_u8(239, 68, 68))),
+            )
+            .child(
+                el().key("bulk-clear")
+                    .role("button")
+                    .px(4.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .hover(hover_bg)
+                    .on_press(|s: &mut State| {
+                        s.selected_sessions.clear();
+                        s.selection_anchor = None;
+                    })
+                    .child(icon(&ic::CLOSE, 11.0).color(muted)),
+            );
+        sess_list = sess_list.child(bulk_bar);
+    }
     for (idx, sess) in s.sessions.iter().enumerate() {
         let selected = idx == s.active_session && s.tab == Tab::Chat;
-        let item = row()
+        let is_multi = s.selected_sessions.contains(&idx);
+        let accent = Color::srgb_u8(99, 102, 241);
+        let mut item = row()
             .key(format!("sess-{}", sess.key))
             .role("button")
             .h(28.0)
@@ -1747,16 +1861,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .px(8.0)
             .center_y()
             .radius(6.0)
-            .fill(if selected { pressed_bg } else { Color::TRANSPARENT })
-            .hover(if selected { Color::TRANSPARENT } else { hover_bg })
-            .on_press(move |s: &mut State| {
-                s.active_session = idx;
-                s.tab = Tab::Chat;
+            .fill(if is_multi {
+                accent.alpha(0.20)
+            } else if selected {
+                pressed_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if selected || is_multi { Color::TRANSPARENT } else { hover_bg })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let m = tx.mods();
+                s.click_session(idx, m.shift, m.cmd || m.ctrl);
             })
             .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                 s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
             })
-            .child(text(sess.title.clone()).font(LABEL).color(if selected { fg } else { muted }));
+            .child(text(sess.title.clone()).font(LABEL).color(if selected || is_multi { fg } else { muted }));
+        if is_multi {
+            item = item.border(1.0, accent.alpha(0.55));
+        }
         sess_list = sess_list.child(item);
     }
 
@@ -2526,7 +2649,34 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         s.context_menu = None;
                         s.open_panel(SidePanel::Files);
                     }));
-                if s.sessions.len() > 1 {
+                if s.selected_sessions.len() > 1 {
+                    let count = s.selected_sessions.len();
+                    menu = menu
+                        .child(
+                            row()
+                                .key("cm-bulk-close")
+                                .role("button")
+                                .w_full()
+                                .h(28.0)
+                                .px(10.0)
+                                .gap(8.0)
+                                .center_y()
+                                .radius(6.0)
+                                .hover(hover_bg)
+                                .press(pressed_bg)
+                                .on_press(|s: &mut State| {
+                                    s.context_menu = None;
+                                    s.close_selected_sessions();
+                                })
+                                .child(icon(&ic::CLOSE, 14.0).color(Color::srgb_u8(239, 68, 68)))
+                                .child(text(format!("Close {count} selected")).font(LABEL_SM).color(Color::srgb_u8(239, 68, 68))),
+                        )
+                        .child(ctx_row("cm-clear-sel", &ic::CLOSE, "Clear selection", "Esc").on_press(|s: &mut State| {
+                            s.context_menu = None;
+                            s.selected_sessions.clear();
+                            s.selection_anchor = None;
+                        }));
+                } else if s.sessions.len() > 1 {
                     menu = menu.child(ctx_row("cm-close", &ic::CLOSE, "Close tab", "").on_press(move |s: &mut State| {
                         s.context_menu = None;
                         s.close_session(idx);
