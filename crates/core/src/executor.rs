@@ -131,6 +131,7 @@ impl Executor {
     pub async fn execute(&self, op: &str, args: &Value) -> Result<Value> {
         match op {
             "ls" => self.op_ls(args),
+            "repos" => self.op_repos(),
             "read" => self.op_read(args),
             "write" => self.op_write(args),
             "patch" => self.op_patch(args),
@@ -182,6 +183,53 @@ impl Executor {
             }
         }
         Ok(json!({ "entries": entries }))
+    }
+
+    /// Repositories of the workspace, the way T3 Code's folder scan finds them: if the root
+    /// is itself a repository it is the only one, otherwise the direct subfolders are listed
+    /// with their kind (`git` / `plain`) so nobody has to add them by hand.
+    fn op_repos(&self) -> Result<Value> {
+        let name_of = |p: &std::path::Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        if self.root.join(".git").exists() {
+            return Ok(json!({ "repositories": [{
+                "name": name_of(&self.root),
+                "path": self.root.to_string_lossy(),
+                "state": "git",
+            }] }));
+        }
+        let mut repos = Vec::new();
+        for entry in std::fs::read_dir(&self.root)?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            let path = entry.path();
+            let state = if path.join(".git").exists() {
+                "git"
+            } else {
+                "plain"
+            };
+            repos.push(json!({
+                "name": name,
+                "path": path.to_string_lossy(),
+                "state": state,
+            }));
+        }
+        repos.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .cmp(&b["name"].as_str().unwrap_or_default().to_lowercase())
+        });
+        Ok(json!({ "repositories": repos }))
     }
 
     fn op_read(&self, args: &Value) -> Result<Value> {
@@ -505,6 +553,40 @@ mod tests {
         let mut exec2 = Executor::new(root.clone(), false, false).unwrap();
         exec2.set_extra_roots(&[base.join("ghost").to_string_lossy().to_string()]);
         assert!(exec2.extra_roots().is_empty());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+    /// `repos` lists what the workspace root contains the way T3 Code's folder scan does.
+    #[tokio::test]
+    async fn test_repos_scan() {
+        let base = std::env::temp_dir().join(format!("hd-repos-{}", uuid::Uuid::new_v4()));
+        let root = base.join("workspace");
+        std::fs::create_dir_all(root.join("servers/backend/.git")).unwrap();
+        std::fs::create_dir_all(root.join("landing")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+
+        let exec = Executor::new(root.clone(), false, false).unwrap();
+        let out = exec.execute("repos", &json!({})).await.unwrap();
+        let names: Vec<(&str, &str)> = out["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["name"].as_str().unwrap(), r["state"].as_str().unwrap()))
+            .collect();
+        assert_eq!(names, vec![("landing", "plain"), ("servers", "plain")]);
+
+        // A root that is itself a repository is the only entry.
+        let bare = base.join("single");
+        std::fs::create_dir_all(bare.join(".git")).unwrap();
+        std::fs::create_dir_all(bare.join("src")).unwrap();
+        let exec = Executor::new(bare.clone(), false, false).unwrap();
+        let out = exec.execute("repos", &json!({})).await.unwrap();
+        let repos = out["repositories"].as_array().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0]["state"], "git");
+        assert_eq!(repos[0]["name"], "single");
 
         std::fs::remove_dir_all(&base).ok();
     }

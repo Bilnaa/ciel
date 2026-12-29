@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use hermes_desk_core::client::{run_mount_loop, HubClient};
 use hermes_desk_core::config::Config;
 use hermes_desk_core::executor::Executor;
-use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
+use hermes_desk_core::protocol::{
+    CallRequest, ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo,
+};
 use rune::{
     col, el, icon, row, rule, text, text_input, App, AppSpec, Color, Cursor, Cx, Drag, Easing, El,
     Family, GridRow, Icon, Key, KeyEvent, LineCap, LoopSpec, Path, Phase, PointerPress, ScrollSpec,
@@ -324,6 +326,13 @@ struct PersistedState {
     auto_settle_days: u32,
 }
 
+/// A repository or folder the mount found under a workspace root.
+#[derive(Debug, Clone, Deserialize)]
+struct RepoRow {
+    name: String,
+    state: String,
+}
+
 enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
@@ -353,6 +362,7 @@ enum UiEvent {
     },
     RenameDone(Result<String, String>),
     FoldersDone(Result<(), String>),
+    ReposDone(Result<Vec<RepoRow>, String>),
     MediaLoaded {
         path: String,
         state: MediaState,
@@ -1042,6 +1052,9 @@ struct State {
     folders_input: TextEdit,
     folders_error: String,
     folders_draft: Vec<String>,
+    /// Repositories found under the workspace root by the mount (T3 Code's folder scan).
+    folder_repos: Vec<RepoRow>,
+    folder_repos_loading: bool,
     server_input: TextEdit,
     token_input: TextEdit,
     mount_input: TextEdit,
@@ -1181,6 +1194,8 @@ impl State {
             folders_input: TextEdit::new(""),
             folders_error: String::new(),
             folders_draft: Vec::new(),
+            folder_repos: Vec::new(),
+            folder_repos_loading: false,
             server_input: TextEdit::new(&cfg.server_url),
             token_input: TextEdit::new(&cfg.token),
             mount_input: TextEdit::new("."),
@@ -2031,6 +2046,51 @@ impl State {
         self.refresh_workspaces();
     }
 
+    /// Ask the workspace's mount for the repositories under its root (one level, `.git`
+    /// folders), the way T3 Code discovers them without anyone adding them.
+    fn load_workspace_repos(&mut self) {
+        let Some(id) = self.folders_target.clone() else {
+            return;
+        };
+        let Some(client) = self.client() else {
+            return;
+        };
+        self.folder_repos.clear();
+        self.folder_repos_loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let req = CallRequest {
+                op: "repos".to_string(),
+                args: serde_json::json!({}),
+                timeout: 30,
+            };
+            let res = match client.call_workspace(&id, &req).await {
+                Ok(v) => {
+                    if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+                        v.pointer("/data/repositories")
+                            .cloned()
+                            .and_then(|r| serde_json::from_value::<Vec<RepoRow>>(r).ok())
+                            .ok_or_else(|| "unexpected scan reply".to_string())
+                    } else {
+                        Err(v
+                            .get("error")
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("scan failed")
+                            .to_string())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::ReposDone(res));
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+    }
+
     /// Push the edited list of linked folders to the hub, which hands it to the workspace's
     /// mount on its next heartbeat.
     fn save_linked_folders(&mut self) {
@@ -2508,6 +2568,15 @@ impl State {
                     self.status = format!("Rename failed: {e}");
                 }
                 UiEvent::FoldersDone(Ok(())) => {}
+                UiEvent::ReposDone(Ok(rows)) => {
+                    self.folder_repos = rows;
+                    self.folder_repos_loading = false;
+                }
+                UiEvent::ReposDone(Err(e)) => {
+                    self.folder_repos.clear();
+                    self.folder_repos_loading = false;
+                    self.status = format!("Repository scan failed: {e}");
+                }
                 UiEvent::FoldersDone(Err(e)) => {
                     self.folders_error = format!("Hub error: {e}");
                 }
@@ -4055,6 +4124,73 @@ fn linked_folders_modal(
                 .color(muted)
                 .wrap(),
         );
+
+    // Repositories found under the workspace root (discovered, not added by hand).
+    body = body.child(
+        row()
+            .w_full()
+            .pt(4.0)
+            .center_y()
+            .child(text("REPOSITORIES").font(BADGE).color(muted)),
+    );
+    let mut found = col().key("folders-repos-list").w_full().gap(2.0);
+    if s.folder_repos_loading {
+        found = found.child(
+            row().w_full().h(26.0).px(8.0).center_y().child(
+                text("Scanning the workspace root...")
+                    .font(LABEL_SM)
+                    .color(muted),
+            ),
+        );
+    } else if s.folder_repos.is_empty() {
+        found = found.child(
+            row().w_full().h(26.0).px(8.0).center_y().child(
+                text("No repository found in the workspace root")
+                    .font(LABEL_SM)
+                    .color(muted),
+            ),
+        );
+    }
+    for (i, repo) in s.folder_repos.iter().enumerate() {
+        let is_git = repo.state == "git";
+        let badge = if is_git { "GIT" } else { "FOLDER" };
+        found = found.child(
+            row()
+                .key(format!("folders-repo-{i}"))
+                .w_full()
+                .min_h(28.0)
+                .px(8.0)
+                .py(3.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::FOLDER, 14.0).color(muted))
+                .child(
+                    text(repo.name.clone())
+                        .font(LABEL)
+                        .color(fg)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .h(16.0)
+                        .px(5.0)
+                        .center()
+                        .radius(4.0)
+                        .border(1.0, border)
+                        .child(text(badge).font(BADGE).color(muted)),
+                ),
+        );
+    }
+    body = body.child(found);
+    body = body.child(
+        row()
+            .w_full()
+            .pt(4.0)
+            .center_y()
+            .child(text("LINKED FOLDERS").font(BADGE).color(muted)),
+    );
 
     // Current list: one row per linked folder, with a remove button.
     let mut list = col().key("folders-ws-list").w_full().gap(2.0);
@@ -7038,6 +7174,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.folders_input = TextEdit::new("");
                                 s.folders_error.clear();
                                 s.folders_open = true;
+                                s.load_workspace_repos();
                             },
                         ),
                     )
