@@ -122,6 +122,7 @@ struct State {
     stream_abort: Option<tokio::task::AbortHandle>,
     stream_started: Option<std::time::Instant>,
     collapsed_tools: std::collections::HashSet<String>,
+    project_icons: std::collections::HashMap<String, Option<rune::Pixels>>,
     status: String,
     rx: Receiver<UiEvent>,
     tx: Sender<UiEvent>,
@@ -192,6 +193,7 @@ impl State {
             stream_abort: None,
             stream_started: None,
             collapsed_tools: std::collections::HashSet::new(),
+            project_icons: std::collections::HashMap::new(),
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
             } else {
@@ -592,6 +594,12 @@ impl State {
                         self.active_workspace = list.first().map(|w| w.id.clone());
                     }
                     self.status = format!("{} workspace(s)", list.len());
+                    for ws in &list {
+                        if !self.project_icons.contains_key(&ws.root) {
+                            let px = load_project_pixels(&ws.root);
+                            self.project_icons.insert(ws.root.clone(), px);
+                        }
+                    }
                     self.workspaces = list;
                 }
                 UiEvent::Workspaces(Err(e)) => {
@@ -924,8 +932,118 @@ fn settings_input(
         )
 }
 
-/// T3-style 2-letter colored monogram badge for a workspace.
-fn workspace_badge(name: &str, dark: bool) -> El {
+/// Deterministic project icon discovery:
+/// 1) Explicit root overrides (.hermes-desk.png, icon.png, logo.png)
+/// 2) Standard web/mobile/desktop icon paths at root
+/// 3) Multi-repo folder (e.g. ~/dev/Mejiro): 1-level scan with priority order
+///    (mobile, app, web, landing, frontend, client, desktop, then alphabetical).
+fn find_icon_in_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        ".hermes-desk.png",
+        "icon.png",
+        "logo.png",
+        "favicon.png",
+        "favicon.ico",
+        "public/favicon.png",
+        "public/favicon.ico",
+        "public/icon.png",
+        "public/logo.png",
+        "app/icon.png",
+        "app/favicon.ico",
+        "src/app/icon.png",
+        "src/app/favicon.ico",
+        "assets/icon.png",
+        "assets/images/icon.png",
+        "assets/logo.png",
+        "static/favicon.png",
+        "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+        "composeApp/src/androidMain/res/mipmap-xxxhdpi/ic_launcher.png",
+        "shared/src/commonMain/resources/icon.png",
+    ];
+    for rel in CANDIDATES {
+        let p = dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // iOS AppIcon.appiconset
+    for xc in [
+        "ios/Runner/Assets.xcassets/AppIcon.appiconset",
+        "iosApp/iosApp/Assets.xcassets/AppIcon.appiconset",
+        "Assets.xcassets/AppIcon.appiconset",
+    ] {
+        let appicon = dir.join(xc);
+        if let Ok(rd) = std::fs::read_dir(&appicon) {
+            let mut pngs: Vec<std::path::PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+                .collect();
+            pngs.sort();
+            if let Some(first) = pngs.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
+fn discover_project_icon(root: &str) -> Option<std::path::PathBuf> {
+    let base = std::path::Path::new(root);
+    if !base.is_dir() {
+        return None;
+    }
+    if let Some(p) = find_icon_in_dir(base) {
+        return Some(p);
+    }
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return None;
+    };
+    let mut subdirs: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_dir() {
+                return false;
+            }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            !name.starts_with('.')
+                && !matches!(name, "node_modules" | "target" | "build" | "dist" | "vendor")
+        })
+        .collect();
+    const PRIORITY: &[&str] = &["mobile", "app", "web", "landing", "frontend", "client", "desktop"];
+    subdirs.sort_by(|a, b| {
+        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let pa = PRIORITY.iter().position(|&k| k == na).unwrap_or(PRIORITY.len());
+        let pb = PRIORITY.iter().position(|&k| k == nb).unwrap_or(PRIORITY.len());
+        pa.cmp(&pb).then_with(|| na.cmp(&nb))
+    });
+    for sub in subdirs {
+        if let Some(p) = find_icon_in_dir(&sub) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_project_pixels(root: &str) -> Option<rune::Pixels> {
+    let path = discover_project_icon(root)?;
+    let img = image::open(&path).ok()?;
+    let resized = img.resize_to_fill(64, 64, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
+    Some(rune::Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// Project icon if discovered on disk, otherwise T3-style 2-letter colored monogram badge.
+fn workspace_badge(name: &str, pixels: Option<&rune::Pixels>, dark: bool) -> El {
+    if let Some(px) = pixels {
+        return el()
+            .size(20.0, 20.0)
+            .radius(5.0)
+            .clip_x()
+            .pixels_fit(px, rune::SurfaceFit::Fit);
+    }
     let mut chars = name.chars().filter(|c| c.is_alphanumeric());
     let a = chars.next().unwrap_or('W').to_ascii_uppercase();
     let b = chars.next().unwrap_or('S').to_ascii_uppercase();
@@ -1002,7 +1120,7 @@ fn workspace_picker_modal(
             .fill(if is_highlighted { pressed_bg } else { Color::TRANSPARENT })
             .hover(if is_highlighted { Color::TRANSPARENT } else { hover_bg })
             .on_press(move |s: &mut State| s.select_workspace(Some(id.clone())))
-            .child(workspace_badge(&ws.name, dark))
+            .child(workspace_badge(&ws.name, s.project_icons.get(&ws.root).and_then(|o| o.as_ref()), dark))
             .child(
                 col()
                     .grow(1.0)
@@ -1296,12 +1414,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut tab_strip = row().key("titlebar-tabs").gap(4.0).center_y();
     for (idx, sess) in s.sessions.iter().take(6).enumerate() {
         let is_active = idx == s.active_session && s.tab == Tab::Chat;
-        let ws_label = sess
+        let ws_info = sess
             .workspace_id
             .as_deref()
-            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid).map(|w| w.name.as_str()))
+            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid));
+        let ws_label = ws_info
+            .map(|w| w.name.as_str())
             .or(sess.workspace_id.as_deref())
             .unwrap_or("HD");
+        let ws_px = ws_info.and_then(|w| s.project_icons.get(&w.root).and_then(|o| o.as_ref()));
         let short_title: String = sess.title.chars().take(24).collect();
         let mut tab_el = row()
             .key(format!("tab-{idx}"))
@@ -1321,7 +1442,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 s.persist();
             })
-            .child(workspace_badge(ws_label, dark))
+            .child(workspace_badge(ws_label, ws_px, dark))
             .child(text(short_title).font(LABEL_SM).color(if is_active { fg } else { muted }));
         if is_active {
             tab_el = tab_el.fill(surface_raised).border(1.0, border);
@@ -1687,7 +1808,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .press(pressed_bg)
                 .on_press(|s: &mut State| s.open_picker());
             if let Some(ws) = s.active_workspace_info() {
-                composer_ws_btn = composer_ws_btn.child(workspace_badge(&ws.name, dark));
+                composer_ws_btn = composer_ws_btn.child(workspace_badge(
+                    &ws.name,
+                    s.project_icons.get(&ws.root).and_then(|o| o.as_ref()),
+                    dark,
+                ));
             } else {
                 composer_ws_btn = composer_ws_btn.child(icon(&ic::FOLDER, 13.0).color(muted));
             }

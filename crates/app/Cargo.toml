@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 hermes-desk-core = { path = "../core" }
 hostname.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "webp"] }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "d949f1f27a64b4b57fba12456c30ff377df851e2", features = ["json", "text-full"] }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "d949f1f27a64b4b57fba12456c30ff377df851e2", default-features = false, features = ["markdown", "syntax"] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "d949f1f27a64b4b57fba12456c30ff377df851e2" }
