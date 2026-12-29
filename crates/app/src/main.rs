@@ -351,6 +351,7 @@ enum UiEvent {
         attempt: u32,
         max: u32,
     },
+    RenameDone(Result<String, String>),
     MediaLoaded {
         path: String,
         state: MediaState,
@@ -1031,6 +1032,10 @@ struct State {
     new_ws_open: bool,
     new_ws_input: TextEdit,
     new_ws_error: String,
+    rename_open: bool,
+    rename_target: Option<String>,
+    rename_input: TextEdit,
+    rename_error: String,
     server_input: TextEdit,
     token_input: TextEdit,
     mount_input: TextEdit,
@@ -1161,6 +1166,10 @@ impl State {
             new_ws_open: false,
             new_ws_input: TextEdit::new(""),
             new_ws_error: String::new(),
+            rename_open: false,
+            rename_target: None,
+            rename_input: TextEdit::new(""),
+            rename_error: String::new(),
             server_input: TextEdit::new(&cfg.server_url),
             token_input: TextEdit::new(&cfg.token),
             mount_input: TextEdit::new("."),
@@ -1807,6 +1816,18 @@ impl State {
     }
 
     fn handle_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.rename_open {
+            match &ev.key {
+                Key::Escape => {
+                    self.rename_open = false;
+                    self.rename_target = None;
+                    self.rename_error.clear();
+                }
+                Key::Enter => self.apply_rename(),
+                _ => {}
+            }
+            return true;
+        }
         if self.new_ws_open {
             match &ev.key {
                 Key::Escape => {
@@ -1944,6 +1965,43 @@ impl State {
     fn mount_local(&mut self) {
         let raw = self.mount_input.text.trim().to_string();
         self.mount_path(raw);
+    }
+
+    /// Rename a workspace: the label is stored on the hub (like T3's custom project title),
+    /// so every client shows it and a reconnect no longer resets it to the folder name.
+    fn apply_rename(&mut self) {
+        let name = self.rename_input.text.trim().to_string();
+        if name.is_empty() {
+            self.rename_error = "Enter a name".to_string();
+            return;
+        }
+        let Some(id) = self.rename_target.clone() else {
+            self.rename_open = false;
+            return;
+        };
+        let Some(client) = self.client() else {
+            self.status = "Missing server URL".to_string();
+            return;
+        };
+        self.rename_open = false;
+        self.rename_target = None;
+        self.rename_error.clear();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .rename_workspace(&id, &name)
+                .await
+                .map(|_| name)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::RenameDone(res));
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+        self.refresh_workspaces();
     }
 
     /// Create a workspace from any folder path on this machine: the path is resolved (`~`
@@ -2350,6 +2408,12 @@ impl State {
                 }
                 UiEvent::Workspaces(Err(e)) => {
                     self.status = format!("Hub error: {e}");
+                }
+                UiEvent::RenameDone(Ok(name)) => {
+                    self.status = format!("Renamed to {name}");
+                }
+                UiEvent::RenameDone(Err(e)) => {
+                    self.status = format!("Rename failed: {e}");
                 }
                 UiEvent::Mounted(Ok(ws)) => {
                     self.mounted_id = Some(ws.id.clone());
@@ -3703,6 +3767,144 @@ fn new_workspace_modal(
                 .on_press(|s: &mut State| {
                     s.new_ws_open = false;
                     s.new_ws_error.clear();
+                }),
+        )
+        .child(modal.absolute(dlg_x, dlg_y))
+}
+
+/// Rename dialog: the label the user sees for a workspace (T3 Code lets a project keep a
+/// custom title that wins over its folder name).
+#[allow(clippy::too_many_arguments)]
+fn rename_workspace_modal(
+    s: &State,
+    dark: bool,
+    bg: Color,
+    surface: Color,
+    border: Color,
+    fg: Color,
+    muted: Color,
+    hover_bg: Color,
+    pressed_bg: Color,
+) -> El {
+    let [win_w, win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+    let dlg_w = (win_w - 32.0).clamp(0.0, 400.0);
+    let dlg_x = (win_w - dlg_w) / 2.0;
+
+    let cancel = el()
+        .key("rename-ws-cancel")
+        .role("button")
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .hover(hover_bg)
+        .press(pressed_bg)
+        .on_press(|s: &mut State| {
+            s.rename_open = false;
+            s.rename_target = None;
+            s.rename_error.clear();
+        })
+        .child(text("Cancel").font(LABEL_SM).color(muted));
+
+    let save = el()
+        .key("rename-ws-save")
+        .role("button")
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(14.0)
+        .center()
+        .radius(6.0)
+        .fill(fg)
+        .hover(fg.alpha(0.88))
+        .press(fg.alpha(0.78))
+        .on_press(|s: &mut State| s.apply_rename())
+        .child(text("Save").font(LABEL_SM).color(bg));
+
+    let mut body = col()
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .gap(10.0)
+        .child(text("Rename workspace").font(TITLE).color(fg))
+        .child(
+            text("The name shown in the sidebar. The folder and its workspace id stay unchanged.")
+                .font(LABEL_SM)
+                .color(muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .center_y()
+                .radius(7.0)
+                .fill(bg)
+                .border(1.0, border)
+                .clip_x()
+                .child(
+                    text_input(&s.rename_input, BODY)
+                        .key("rename-ws-name")
+                        .single_line()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .placeholder("Workspace name", muted)
+                        .color(fg)
+                        .on_edit(|s: &mut State| &mut s.rename_input)
+                        .on_submit(|s: &mut State, _| s.apply_rename()),
+                ),
+        );
+    if !s.rename_error.is_empty() {
+        body = body.child(
+            text(s.rename_error.clone())
+                .font(LABEL_SM)
+                .color(Color::srgb_u8(239, 68, 68))
+                .wrap(),
+        );
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .justify_end()
+            .center_y()
+            .child(cancel)
+            .child(save),
+    );
+
+    let modal = col()
+        .key("rename-workspace-modal")
+        .w(dlg_w)
+        .radius(12.0)
+        .fill(surface)
+        .border(1.0, border)
+        .clip_soft(12.0)
+        .box_shadow(Shadow {
+            y: 16.0,
+            blur: 40.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(if dark { 0.55 } else { 0.22 }),
+            ..Shadow::default()
+        })
+        .child(body);
+    let dlg_y = ((win_h * 0.28).max(0.0)).min((win_h - 200.0).max(0.0));
+
+    el().key("rename-workspace-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key("rename-workspace-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(if dark { 0.48 } else { 0.28 }))
+                .on_press(|s: &mut State| {
+                    s.rename_open = false;
+                    s.rename_target = None;
+                    s.rename_error.clear();
                 }),
         )
         .child(modal.absolute(dlg_x, dlg_y))
@@ -6139,6 +6341,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             pressed_bg,
         ));
     }
+    if s.rename_open {
+        layered = layered.child(rename_workspace_modal(
+            s,
+            dark,
+            bg,
+            surface_raised,
+            border,
+            fg,
+            muted,
+            hover_bg,
+            pressed_bg,
+        ));
+    }
     if let Some((mx, my, target)) = s.context_menu.clone() {
         let ctx_row = |key: &str, glyph: &'static Icon, label: &str, hint: &str| {
             row()
@@ -6391,7 +6606,27 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let wid1 = ws_id.clone();
                 let wid2 = ws_id.clone();
                 let wid3 = ws_id.clone();
+                let wid4 = ws_id.clone();
+                let cur_name = s
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == ws_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default();
                 menu = menu
+                    .child(
+                        ctx_row("cm-ws-rename", &ic::PENCIL_LINE, "Rename...", "").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.rename_target = Some(wid4.clone());
+                                s.rename_input = TextEdit::new(&cur_name);
+                                let end = s.rename_input.text.len();
+                                s.rename_input.set_caret(end);
+                                s.rename_error.clear();
+                                s.rename_open = true;
+                            },
+                        ),
+                    )
                     .child(
                         ctx_row("cm-ws-new", &ic::PLUS, "New session here", "").on_press(
                             move |s: &mut State| {

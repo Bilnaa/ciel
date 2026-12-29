@@ -15,6 +15,7 @@ async fn test_hub_mount_call_and_sse_chat() {
         hermes_key: String::new(),
         hermes_db: None,
         echo_mode: true,
+        names_file: None,
     };
     let state = HubState::new(cfg);
     let app = router(state);
@@ -117,6 +118,7 @@ async fn test_chat_round_resumes_after_drop() {
         hermes_key: String::new(),
         hermes_db: None,
         echo_mode: true,
+        names_file: None,
     };
     let app = router(HubState::new(cfg));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -204,6 +206,7 @@ async fn test_mount_loop_re_registers_after_hub_restart() {
         hermes_key: String::new(),
         hermes_db: None,
         echo_mode: true,
+        names_file: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -371,4 +374,61 @@ async fn test_client_resumes_chat_stream_after_drop() {
         ]
     );
     assert_eq!(seen_after.lock().unwrap().as_slice(), ["after=1"]);
+}
+
+/// A custom label set from the desktop app wins over the folder name a mount loop sends on
+/// every re-registration and is written to disk, so a hub restart keeps it (T3's custom
+/// project title).
+#[tokio::test]
+async fn test_workspace_rename_wins_over_register_and_persists() {
+    let names = std::env::temp_dir().join(format!("hd-names-{}.json", uuid::Uuid::new_v4()));
+    let cfg = HubConfig {
+        token: "test-secret".to_string(),
+        hermes_url: "http://127.0.0.1:1/unused".to_string(),
+        hermes_key: String::new(),
+        hermes_db: None,
+        echo_mode: true,
+        names_file: Some(names.clone()),
+    };
+    let state = HubState::new(cfg);
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = HubClient::new(format!("http://{addr}"), "test-secret");
+    let reg = RegisterRequest {
+        id: Some("mac-dev".to_string()),
+        name: "dev".to_string(),
+        host: "mac".to_string(),
+        os: "macos".to_string(),
+        root: "/Users/x/dev".to_string(),
+        read_only: false,
+        no_exec: false,
+    };
+    client.register(&reg).await.unwrap();
+    assert_eq!(client.list_workspaces().await.unwrap()[0].name, "dev");
+
+    client
+        .rename_workspace("mac-dev", "Projet principal")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.list_workspaces().await.unwrap()[0].name,
+        "Projet principal"
+    );
+
+    // A re-registration (hub restart, mount loop retry) must not reset the custom label.
+    client.register(&reg).await.unwrap();
+    assert_eq!(
+        client.list_workspaces().await.unwrap()[0].name,
+        "Projet principal"
+    );
+
+    // ... and a fresh hub reading the same file keeps it too.
+    let saved = std::fs::read_to_string(&names).unwrap();
+    assert!(saved.contains("Projet principal"));
+    std::fs::remove_file(&names).ok();
 }

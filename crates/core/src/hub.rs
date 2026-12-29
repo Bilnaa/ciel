@@ -10,7 +10,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use futures_util::StreamExt;
@@ -31,6 +31,8 @@ pub struct HubConfig {
     pub hermes_key: String,
     pub hermes_db: Option<PathBuf>,
     pub echo_mode: bool,
+    /// Where user-chosen workspace names live; `None` = next to config.toml.
+    pub names_file: Option<PathBuf>,
 }
 
 struct WorkspaceEntry {
@@ -137,6 +139,10 @@ fn with_round_header(mut resp: Response, round_id: &str) -> Response {
 pub struct HubState {
     cfg: HubConfig,
     workspaces: Mutex<HashMap<String, WorkspaceEntry>>,
+    /// User-chosen workspace labels, keyed by workspace id. They win over the name a mount
+    /// loop sends on every re-registration and survive a hub restart (file-backed).
+    names: Mutex<HashMap<String, String>>,
+    names_file: PathBuf,
     sessions: Mutex<HashMap<String, String>>,
     chats: Mutex<HashMap<String, Arc<ChatRun>>>,
     http: reqwest::Client,
@@ -158,11 +164,22 @@ fn prune_stale(map: &mut HashMap<String, WorkspaceEntry>) {
     map.retain(|_, e| now - e.info.last_seen <= STALE_SECS);
 }
 
+fn default_names_file() -> PathBuf {
+    crate::config::Config::path().with_file_name("workspace-names.json")
+}
+
 impl HubState {
     pub fn new(cfg: HubConfig) -> Arc<Self> {
+        let names_file = cfg.names_file.clone().unwrap_or_else(default_names_file);
+        let names: HashMap<String, String> = std::fs::read_to_string(&names_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         Arc::new(Self {
             cfg,
             workspaces: Mutex::new(HashMap::new()),
+            names: Mutex::new(names),
+            names_file,
             sessions: Mutex::new(HashMap::new()),
             chats: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
@@ -190,6 +207,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/health", get(health))
         .route("/workspaces", get(list_workspaces))
         .route("/workspaces/{id}/call", post(call_workspace))
+        .route("/workspaces/{id}/name", put(rename_workspace))
         .route("/agent/register", post(agent_register))
         .route("/agent/unregister", post(agent_unregister))
         .route("/agent/poll", get(agent_poll))
@@ -241,6 +259,54 @@ async fn list_workspaces(State(state): State<Arc<HubState>>, headers: HeaderMap)
     Json(json!({"ok": true, "workspaces": list})).into_response()
 }
 
+#[derive(Deserialize)]
+struct RenameReq {
+    name: String,
+}
+
+/// Set the label the user sees for a workspace (T3's custom project title). It overrides the
+/// name the mount loop sends on every re-registration and is written to disk so it survives
+/// a hub restart.
+async fn rename_workspace(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RenameReq>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "empty name"})),
+        )
+            .into_response();
+    }
+    {
+        let mut names = state.names.lock().await;
+        names.insert(id.clone(), name.clone());
+        if let Ok(raw) = serde_json::to_string_pretty(&*names) {
+            if let Some(parent) = state.names_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(&state.names_file, raw) {
+                eprintln!("hermes-desk: could not save workspace names: {e}");
+            }
+        }
+    }
+    let mut map = state.workspaces.lock().await;
+    if let Some(entry) = map.get_mut(&id) {
+        entry.info.name = name.clone();
+    }
+    Json(json!({"ok": true, "name": name})).into_response()
+}
+
 async fn agent_register(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -258,7 +324,7 @@ async fn agent_register(
             .as_deref()
             .unwrap_or(&format!("{}-{}", req.host, req.name)),
     );
-    let info = WorkspaceInfo {
+    let mut info = WorkspaceInfo {
         id: ws_id.clone(),
         name: req.name,
         host: req.host,
@@ -268,6 +334,12 @@ async fn agent_register(
         no_exec: req.no_exec,
         last_seen: now_secs(),
     };
+    {
+        let names = state.names.lock().await;
+        if let Some(custom) = names.get(&ws_id) {
+            info.name = custom.clone();
+        }
+    }
     let mut map = state.workspaces.lock().await;
     if let Some(existing) = map.get_mut(&ws_id) {
         existing.info = info.clone();

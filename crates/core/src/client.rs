@@ -68,6 +68,24 @@ impl HubClient {
         Ok(serde_json::from_value(v["workspace"].clone())?)
     }
 
+    /// Give a workspace the label the user sees (T3's custom title); it survives
+    /// re-registrations and hub restarts.
+    pub async fn rename_workspace(&self, ws_id: &str, name: &str) -> Result<()> {
+        let resp = self
+            .auth(
+                self.http
+                    .put(format!("{}/workspaces/{}/name", self.base_url, ws_id)),
+            )
+            .json(&json!({"name": name}))
+            .send()
+            .await?;
+        let v: Value = resp.json().await?;
+        if v["ok"].as_bool() != Some(true) {
+            return Err(anyhow!("rename failed: {v}"));
+        }
+        Ok(())
+    }
+
     pub async fn unregister(&self, ws_id: &str) -> Result<()> {
         let _ = self
             .auth(

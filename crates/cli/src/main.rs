@@ -99,6 +99,7 @@ async fn main() -> Result<()> {
                 hermes_key: hermes_key.unwrap_or(cfg.hermes_key),
                 hermes_db: hermes_db.or_else(|| cfg.hermes_db.map(PathBuf::from)),
                 echo_mode: echo,
+                names_file: None,
             };
             serve(&host, port, hub_cfg).await?;
         }
