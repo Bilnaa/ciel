@@ -1594,13 +1594,22 @@ fn workspace_picker_modal(
                 .child(text("Close").font(LABEL_SM).color(muted)),
         );
 
+    // OpenCode `DialogSize::Normal` (opencode-ui/src/dialog.rs):
+    // width = min(win_w - 32, 480), height = min(win_h - 32, 368), top = (win_h - height) / 2.
+    let [win_w, win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+    let dlg_w = (win_w - 32.0).min(480.0).max(0.0);
+    let dlg_h = (win_h - 32.0).min(368.0).max(0.0);
+    let dlg_x = (win_w - dlg_w) / 2.0;
+    let dlg_y = ((win_h - dlg_h) / 2.0).max(0.0);
+
     let modal = col()
         .key("workspace-picker-modal")
-        .w(520.0)
-        .max_h(480.0)
+        .w(dlg_w)
+        .h(dlg_h)
         .radius(12.0)
         .fill(surface)
         .border(1.0, border)
+        .clip_soft(12.0)
         .box_shadow(Shadow {
             y: 16.0,
             blur: 40.0,
@@ -1610,7 +1619,13 @@ fn workspace_picker_modal(
         })
         .child(search_bar)
         .child(rule(0.5, border))
-        .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(list.scroll(ScrollSpec { stick_bottom: false })),
+        )
         .child(rule(0.5, border))
         .child(footer);
 
@@ -1627,15 +1642,7 @@ fn workspace_picker_modal(
                 .fill(Color::BLACK.alpha(if dark { 0.48 } else { 0.28 }))
                 .on_press(|s: &mut State| s.close_picker()),
         )
-        .child(
-            col()
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .pt(88.0)
-                .items_center()
-                .child(modal),
-        )
+        .child(modal.absolute(dlg_x, dlg_y))
 }
 
 /// Open an external URL in the system default browser (http/https/mailto only).
@@ -2645,7 +2652,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(titlebar)
         .child(body);
 
-    let mut layered = el().w_full().h_full().child(root);
+    let mut layered = el().key("zoom").w_full().h_full().child(root);
     if s.picker_open {
         layered = layered.child(workspace_picker_modal(
             s,
