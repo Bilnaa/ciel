@@ -294,16 +294,11 @@ fn host_name() -> String {
 }
 
 /// Registration request describing an executor, under an existing workspace id.
-fn register_request_for(ws_id: &str, executor: &Executor) -> RegisterRequest {
+fn register_request_for(ws_id: &str, executor: &Executor, name: &str) -> RegisterRequest {
     let root = executor.root();
-    let name = root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("workspace")
-        .to_string();
     RegisterRequest {
         id: Some(ws_id.to_string()),
-        name,
+        name: name.to_string(),
         host: host_name(),
         os: std::env::consts::OS.to_string(),
         root: root.to_string_lossy().to_string(),
@@ -316,6 +311,7 @@ pub async fn run_mount_loop(
     client: HubClient,
     ws_id: String,
     executor: Executor,
+    name: String,
     mut stop: watch::Receiver<bool>,
 ) {
     // Heartbeat task: a long `remote_exec` blocks the poll, not the process; without this
@@ -372,7 +368,7 @@ pub async fn run_mount_loop(
                 // announce the mount again instead of polling a ghost forever.
                 if e.to_string().contains("404") {
                     let _ = client
-                        .register(&register_request_for(&ws_id, &executor))
+                        .register(&register_request_for(&ws_id, &executor, &name))
                         .await;
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;

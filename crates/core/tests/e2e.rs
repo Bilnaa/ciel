@@ -48,6 +48,7 @@ async fn test_hub_mount_call_and_sse_chat() {
         client.clone(),
         ws.id.clone(),
         executor,
+        ws.name.clone(),
         stop_rx,
     ));
 
@@ -237,6 +238,7 @@ async fn test_mount_loop_re_registers_after_hub_restart() {
         client.clone(),
         ws.id.clone(),
         executor,
+        ws.name.clone(),
         stop_rx,
     ));
 
@@ -268,6 +270,13 @@ async fn test_mount_loop_re_registers_after_hub_restart() {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     assert!(seen, "mount loop did not re-register after the hub restart");
+    // The loop keeps the workspace label it was given, not the temp folder's basename.
+    let list = client.list_workspaces().await.unwrap();
+    assert_eq!(
+        list.iter().find(|w| w.id == ws.id).unwrap().name,
+        "rereg",
+        "re-registration must keep the workspace label"
+    );
 
     let res = client
         .call_workspace(

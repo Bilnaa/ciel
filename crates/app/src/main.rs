@@ -2080,13 +2080,14 @@ impl State {
             match client.register(&req).await {
                 Ok(ws) => {
                     let ws_id = ws.id.clone();
+                    let ws_name = ws.name.clone();
                     let _ = tx.send(UiEvent::Mounted(Ok(ws)));
                     if let Ok(g) = waker.lock() {
                         if let Some(w) = g.as_ref() {
                             w();
                         }
                     }
-                    run_mount_loop(client, ws_id, executor, stop_rx).await;
+                    run_mount_loop(client, ws_id, executor, ws_name, stop_rx).await;
                 }
                 Err(e) => {
                     let _ = tx.send(UiEvent::Mounted(Err(e.to_string())));

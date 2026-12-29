@@ -174,6 +174,7 @@ async fn main() -> Result<()> {
                 client.clone(),
                 ws.id.clone(),
                 executor,
+                ws.name.clone(),
                 stop_rx,
             ));
 
