@@ -1,5 +1,7 @@
 # hermes-desk
 
+[![check](https://github.com/Bilnaa/hermes-desk/actions/workflows/check.yml/badge.svg)](https://github.com/Bilnaa/hermes-desk/actions/workflows/check.yml)
+
 <p align="center"><img src="assets/icon.png" width="128" alt="hermes-desk icon"></p>
 
 Use a central [Hermes Agent](https://hermes-agent.nousresearch.com/) instance as if it were installed on another machine: a remote workspace mounted on the Hermes side, and a desktop application (Rune) that talks to the same instance it would locally.
@@ -86,7 +88,7 @@ Environment variables override the file.
 
    ```sh
    HERMES_API_KEY=... HERMES_DESK_TOKEN=... HERMES_STATE_DB=~/.hermes/profiles/<profile>/state.db \
-     hermes-desk serve --host 127.0.0.1 --port 7792
+     hermes-desk serve --host 127.0.0.1 --port 7790
    ```
 
 2. The MCP server in Hermes' configuration:
@@ -97,18 +99,26 @@ Environment variables override the file.
        command: hermes-desk
        args: ["mcp"]
        env:
-         HERMES_DESK_URL: "http://127.0.0.1:7792"
+         HERMES_DESK_URL: "http://127.0.0.1:7790"
          HERMES_DESK_TOKEN: "..."
    ```
 
 3. On the client machine, mount a folder and talk:
 
    ```sh
-   hermes-desk config --set-server http://<host>:7792 --set-token <token>
+   hermes-desk config --set-server http://<host>:7790 --set-token <token>
    hermes-desk connect .
    ```
 
    Or open the application, enter the hub address and token in **Settings**, and start chatting.
+
+## Workspaces
+
+A workspace is a folder on a client machine, announced to the hub by `hermes-desk connect <folder>`. Its id (`host-dir`) stays internal; the application shows its label.
+
+- **Rename.** Right-click a workspace, *Rename…*: the label is stored on the hub (`workspace-names.json`) and survives reconnections and restarts.
+- **Linked folders.** Right-click a workspace, *Linked folders…*: besides its root, a workspace can declare extra folders the agent may read, write and run in (by absolute path). They are set from the application, kept on the hub (`workspace-folders.json`), and the mount's executor picks them up on its next heartbeat. `hermes-desk connect --folder <path>` declares one at start.
+- **Repositories.** The same dialog lists the repositories the mount finds under the workspace root (one level, folders with a `.git`) — the agent already reaches them through the root, the list is there to see them.
 
 ## Attachments
 
