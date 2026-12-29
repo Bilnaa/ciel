@@ -40,6 +40,7 @@ Every route requires `Authorization: Bearer <token>` except `/health`.
 | POST | `/workspaces/{id}/call` | Call an executor tool on a mount. |
 | POST | `/agent/register`, `/agent/unregister` | A client machine announces a mount. |
 | GET | `/agent/poll` | A mount waits for a tool call from Hermes. |
+| POST | `/agent/heartbeat` | A mount says it is alive while a tool call runs; entries silent for 60 s are dropped. |
 | POST | `/agent/reply` | Reply from the remote executor. |
 | POST | `/chat` | Conversation turn to Hermes, SSE stream (`ChatEvent`). `stream: false` for a plain response. |
 | GET | `/sessions` | Hermes `api_server` sessions (id, title, date, message count). |

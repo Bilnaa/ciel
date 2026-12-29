@@ -24,6 +24,14 @@ impl Executor {
         })
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn is_no_exec(&self) -> bool {
+        self.no_exec
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

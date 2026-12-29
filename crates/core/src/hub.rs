@@ -54,6 +54,15 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// A mount loop beats every 15 s; give it four missed beats before calling it gone.
+const STALE_SECS: f64 = 60.0;
+
+/// Drops registrations whose mount loop stopped beating (a closed app, a killed `connect`).
+fn prune_stale(map: &mut HashMap<String, WorkspaceEntry>) {
+    let now = now_secs();
+    map.retain(|_, e| now - e.info.last_seen <= STALE_SECS);
+}
+
 impl HubState {
     pub fn new(cfg: HubConfig) -> Arc<Self> {
         Arc::new(Self {
@@ -88,6 +97,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/agent/register", post(agent_register))
         .route("/agent/unregister", post(agent_unregister))
         .route("/agent/poll", get(agent_poll))
+        .route("/agent/heartbeat", post(agent_heartbeat))
         .route("/agent/reply", post(agent_reply))
         .route("/chat", post(chat_endpoint))
         .route("/sessions", get(list_sessions))
@@ -107,7 +117,11 @@ pub async fn serve(host: &str, port: u16, cfg: HubConfig) -> Result<()> {
 }
 
 async fn health(State(state): State<Arc<HubState>>) -> impl IntoResponse {
-    let count = state.workspaces.lock().await.len();
+    let count = {
+        let mut map = state.workspaces.lock().await;
+        prune_stale(&mut map);
+        map.len()
+    };
     Json(json!({
         "ok": true,
         "workspaces": count,
@@ -123,7 +137,8 @@ async fn list_workspaces(State(state): State<Arc<HubState>>, headers: HeaderMap)
         )
             .into_response();
     }
-    let map = state.workspaces.lock().await;
+    let mut map = state.workspaces.lock().await;
+    prune_stale(&mut map);
     let mut list: Vec<WorkspaceInfo> = map.values().map(|e| e.info.clone()).collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
     Json(json!({"ok": true, "workspaces": list})).into_response()
@@ -193,6 +208,34 @@ async fn agent_unregister(
     let mut map = state.workspaces.lock().await;
     let removed = map.remove(&req.id).is_some();
     Json(json!({"ok": true, "removed": removed})).into_response()
+}
+
+/// Keeps a registration alive while its mount loop is busy (a long `remote_exec`
+/// stops the poll, not the process).
+async fn agent_heartbeat(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<UnregisterReq>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let mut map = state.workspaces.lock().await;
+    match map.get_mut(&req.id) {
+        Some(ws) => {
+            ws.info.last_seen = now_secs();
+            Json(json!({"ok": true})).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "workspace not registered"})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -290,6 +333,7 @@ async fn call_workspace(
     let (tx, rx) = oneshot::channel();
     {
         let mut map = state.workspaces.lock().await;
+        prune_stale(&mut map);
         let Some(ws) = map.get_mut(&ws_id) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -354,12 +398,9 @@ async fn chat_endpoint(
             .into_response();
     }
     let ws_info = if let Some(ref wid) = req.workspace_id {
-        state
-            .workspaces
-            .lock()
-            .await
-            .get(wid)
-            .map(|w| w.info.clone())
+        let mut map = state.workspaces.lock().await;
+        prune_stale(&mut map);
+        map.get(wid).map(|w| w.info.clone())
     } else {
         None
     };
@@ -883,4 +924,38 @@ async fn session_title(
 #[derive(Deserialize)]
 struct SessionQuery {
     id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, last_seen: f64) -> WorkspaceEntry {
+        WorkspaceEntry {
+            info: WorkspaceInfo {
+                id: id.to_string(),
+                name: id.to_string(),
+                host: "test".to_string(),
+                os: "linux".to_string(),
+                root: "/tmp".to_string(),
+                read_only: false,
+                no_exec: false,
+                last_seen,
+            },
+            queue: VecDeque::new(),
+            notify: Arc::new(Notify::new()),
+            pending: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn prune_stale_drops_silent_mounts_and_keeps_fresh_ones() {
+        let now = now_secs();
+        let mut map = HashMap::new();
+        map.insert("fresh".to_string(), entry("fresh", now - 5.0));
+        map.insert("gone".to_string(), entry("gone", now - STALE_SECS - 5.0));
+        prune_stale(&mut map);
+        assert!(map.contains_key("fresh"));
+        assert!(!map.contains_key("gone"));
+    }
 }

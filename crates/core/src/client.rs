@@ -105,6 +105,15 @@ impl HubClient {
         Ok(())
     }
 
+    /// Tells the hub this mount is still alive; called while a tool call is running.
+    pub async fn heartbeat(&self, ws_id: &str) -> Result<()> {
+        self.auth(self.http.post(format!("{}/agent/heartbeat", self.base_url)))
+            .json(&json!({"id": ws_id}))
+            .send()
+            .await?;
+        Ok(())
+    }
+
     pub async fn call_workspace(&self, ws_id: &str, req: &CallRequest) -> Result<Value> {
         let resp = self
             .auth(
@@ -193,12 +202,64 @@ impl HubClient {
     }
 }
 
+/// Host name used when a mount loop has to re-register itself.
+fn host_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+        })
+        .unwrap_or_else(|| "local".to_string())
+}
+
+/// Registration request describing an executor, under an existing workspace id.
+fn register_request_for(ws_id: &str, executor: &Executor) -> RegisterRequest {
+    let root = executor.root();
+    let name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace")
+        .to_string();
+    RegisterRequest {
+        id: Some(ws_id.to_string()),
+        name,
+        host: host_name(),
+        os: std::env::consts::OS.to_string(),
+        root: root.to_string_lossy().to_string(),
+        read_only: executor.is_read_only(),
+        no_exec: executor.is_no_exec(),
+    }
+}
+
 pub async fn run_mount_loop(
     client: HubClient,
     ws_id: String,
     executor: Executor,
     mut stop: watch::Receiver<bool>,
 ) {
+    // Heartbeat task: a long `remote_exec` blocks the poll, not the process; without this
+    // the hub would consider the mount dead after STALE_SECS and drop it.
+    let beat = {
+        let client = client.clone();
+        let ws_id = ws_id.clone();
+        let mut stop = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                }
+                if *stop.borrow() {
+                    break;
+                }
+                let _ = client.heartbeat(&ws_id).await;
+            }
+        })
+    };
     loop {
         if *stop.borrow() {
             break;
@@ -229,10 +290,18 @@ pub async fn run_mount_loop(
                 let _ = client.reply(&tool_resp).await;
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(e) => {
+                // 404 means the hub forgot us (it restarted, or our entry went stale):
+                // announce the mount again instead of polling a ghost forever.
+                if e.to_string().contains("404") {
+                    let _ = client
+                        .register(&register_request_for(&ws_id, &executor))
+                        .await;
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
     }
+    beat.abort();
     let _ = client.unregister(&ws_id).await;
 }

@@ -113,6 +113,9 @@ struct ToolStep {
     duration: f64,
     #[serde(default)]
     error: bool,
+    /// A step still marked as running when the app was closed: the turn is gone.
+    #[serde(default)]
+    interrupted: bool,
 }
 
 /// What the client knows about one `MEDIA:` attachment.
@@ -207,6 +210,8 @@ struct SessionRecord {
 
 #[derive(Default, Serialize, Deserialize)]
 struct PersistedState {
+    #[serde(default)]
+    workspaces: Vec<WorkspaceInfo>,
     sessions: Vec<SessionRecord>,
     active_session: usize,
     dark_override: Option<bool>,
@@ -922,7 +927,7 @@ struct State {
     workspaces: Vec<WorkspaceInfo>,
     active_workspace: Option<String>,
     mounted_id: Option<String>,
-    mount_stop: Option<watch::Sender<bool>>,
+    mount_stops: Vec<watch::Sender<bool>>,
     sessions: Vec<SessionRecord>,
     active_session: usize,
     prompt_queue: VecDeque<String>,
@@ -996,11 +1001,23 @@ impl State {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let sessions = if saved.sessions.is_empty() {
+        let saved_workspaces = saved.workspaces.clone();
+        let mut sessions = if saved.sessions.is_empty() {
             vec![new_session_record(None)]
         } else {
             saved.sessions
         };
+        // Steps still flagged running belong to a turn that died with the previous process.
+        for sess in &mut sessions {
+            for m in &mut sess.messages {
+                for step in &mut m.tools {
+                    if step.running {
+                        step.running = false;
+                        step.interrupted = true;
+                    }
+                }
+            }
+        }
         let active_session = saved.active_session.min(sessions.len().saturating_sub(1));
         let active_workspace = sessions[active_session].workspace_id.clone();
         let (tx, rx) = mpsc::channel();
@@ -1025,10 +1042,10 @@ impl State {
             token_input: TextEdit::new(&cfg.token),
             mount_input: TextEdit::new("."),
             prompt_input: TextEdit::new(""),
-            workspaces: Vec::new(),
+            workspaces: saved.workspaces.clone(),
             active_workspace,
             mounted_id: None,
-            mount_stop: None,
+            mount_stops: Vec::new(),
             sessions,
             active_session,
             prompt_queue: VecDeque::new(),
@@ -1075,7 +1092,33 @@ impl State {
         };
         st.sync_media();
         st.sync_titles();
+        st.remount_saved(&saved_workspaces);
         st
+    }
+
+    /// Announces again every workspace the previous run had mounted, keeping its id so the
+    /// sessions that point at it stay attached to the same folder.
+    fn remount_saved(&mut self, saved: &[WorkspaceInfo]) {
+        for ws in saved {
+            let path = PathBuf::from(&ws.root);
+            if !path.is_dir() {
+                continue;
+            }
+            let executor = match Executor::new(path, ws.read_only, ws.no_exec) {
+                Ok(ex) => ex,
+                Err(_) => continue,
+            };
+            let req = RegisterRequest {
+                id: Some(ws.id.clone()),
+                name: ws.name.clone(),
+                host: ws.host.clone(),
+                os: ws.os.clone(),
+                root: ws.root.clone(),
+                read_only: ws.read_only,
+                no_exec: ws.no_exec,
+            };
+            self.start_mount(req, executor);
+        }
     }
 
     fn persist(&self) {
@@ -1084,6 +1127,7 @@ impl State {
             let _ = std::fs::create_dir_all(parent);
         }
         let payload = PersistedState {
+            workspaces: self.workspaces.clone(),
             sessions: self.sessions.clone(),
             active_session: self.active_session,
             dark_override: self.dark_override,
@@ -1590,17 +1634,9 @@ impl State {
     }
 
     fn mount_path(&mut self, raw: String) {
-        let Some(client) = self.client() else {
-            self.status = "Configure server URL first".to_string();
-            self.new_ws_error = "Configure the server URL first".to_string();
-            return;
-        };
         if raw.is_empty() {
             self.status = "Enter a folder path to mount".to_string();
             return;
-        }
-        if let Some(prev) = self.mount_stop.take() {
-            let _ = prev.send(true);
         }
         let path = PathBuf::from(&raw);
         let executor = match Executor::new(path.clone(), false, false) {
@@ -1628,8 +1664,18 @@ impl State {
             read_only: false,
             no_exec: false,
         };
+        self.start_mount(req, executor);
+    }
+
+    /// Announces a mount to the hub and serves it until the app closes. Mounts live side
+    /// by side: mounting a second folder never stops the first.
+    fn start_mount(&mut self, req: RegisterRequest, executor: Executor) {
+        let Some(client) = self.client() else {
+            self.status = "Configure server URL first".to_string();
+            return;
+        };
         let (stop_tx, stop_rx) = watch::channel(false);
-        self.mount_stop = Some(stop_tx);
+        self.mount_stops.push(stop_tx);
         self.status = "Mounting folder...".to_string();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -1934,17 +1980,26 @@ impl State {
             changed = true;
             match ev {
                 UiEvent::Workspaces(Ok(list)) => {
-                    if self.active_workspace.is_none() {
-                        self.active_workspace = list.first().map(|w| w.id.clone());
+                    // Union: the hub knows live registrations, we also keep ours so a hub
+                    // restart never empties the picker before our mounts announce again.
+                    for ws in list {
+                        match self.workspaces.iter_mut().find(|w| w.id == ws.id) {
+                            Some(existing) => *existing = ws,
+                            None => self.workspaces.push(ws),
+                        }
                     }
-                    self.status = format!("{} workspace(s)", list.len());
-                    for ws in &list {
+                    self.workspaces.sort_by(|a, b| a.id.cmp(&b.id));
+                    if self.active_workspace.is_none() {
+                        self.active_workspace = self.workspaces.first().map(|w| w.id.clone());
+                    }
+                    self.status = format!("{} workspace(s)", self.workspaces.len());
+                    for ws in &self.workspaces {
                         if !self.project_icons.contains_key(&ws.root) {
                             let px = load_project_pixels(&ws.root);
                             self.project_icons.insert(ws.root.clone(), px);
                         }
                     }
-                    self.workspaces = list;
+                    self.persist();
                 }
                 UiEvent::Workspaces(Err(e)) => {
                     self.status = format!("Hub error: {e}");
@@ -1953,9 +2008,16 @@ impl State {
                     self.mounted_id = Some(ws.id.clone());
                     self.active_workspace = Some(ws.id.clone());
                     self.status = format!("Mounted {}", ws.name);
-                    if !self.workspaces.iter().any(|w| w.id == ws.id) {
-                        self.workspaces.push(ws);
+                    if !self.project_icons.contains_key(&ws.root) {
+                        let px = load_project_pixels(&ws.root);
+                        self.project_icons.insert(ws.root.clone(), px);
                     }
+                    match self.workspaces.iter_mut().find(|w| w.id == ws.id) {
+                        Some(existing) => *existing = ws,
+                        None => self.workspaces.push(ws),
+                    }
+                    self.workspaces.sort_by(|a, b| a.id.cmp(&b.id));
+                    self.persist();
                 }
                 UiEvent::Mounted(Err(e)) => {
                     self.status = format!("Mount error: {e}");
@@ -1983,6 +2045,7 @@ impl State {
                             running: true,
                             duration: 0.0,
                             error: false,
+                            interrupted: false,
                         });
                     }
                 }
@@ -2221,6 +2284,8 @@ fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color) -> El {
     } else {
         let verb_color = if step.error {
             Color::srgb_u8(224, 92, 92)
+        } else if step.interrupted {
+            Color::srgb_u8(214, 152, 72)
         } else {
             fg
         };
@@ -2240,7 +2305,13 @@ fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color) -> El {
     } else {
         r = r.child(el().grow(1.0));
     }
-    if !step.running && step.duration > 0.0 {
+    if step.interrupted {
+        r = r.child(
+            text("interrupted")
+                .font(LABEL_SM)
+                .color(Color::srgb_u8(214, 152, 72)),
+        );
+    } else if !step.running && step.duration > 0.0 {
         r = r.child(
             text(format!("{:.1}s", step.duration))
                 .font(LABEL_SM)
