@@ -1,0 +1,499 @@
+use crate::protocol::{
+    slugify, CallRequest, ChatEvent, ChatRequest, RegisterRequest, SessionSummary, ToolRequest,
+    ToolResponse, WorkspaceInfo,
+};
+use anyhow::Result;
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio_stream::wrappers::ReceiverStream;
+
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    pub token: String,
+    pub hermes_url: String,
+    pub hermes_key: String,
+    pub hermes_db: Option<PathBuf>,
+    pub echo_mode: bool,
+}
+
+struct WorkspaceEntry {
+    info: WorkspaceInfo,
+    queue: VecDeque<ToolRequest>,
+    notify: Arc<Notify>,
+    pending: HashMap<String, oneshot::Sender<ToolResponse>>,
+}
+
+pub struct HubState {
+    cfg: HubConfig,
+    workspaces: Mutex<HashMap<String, WorkspaceEntry>>,
+    sessions: Mutex<HashMap<String, String>>,
+    http: reqwest::Client,
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+impl HubState {
+    pub fn new(cfg: HubConfig) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            workspaces: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(600))
+                .build()
+                .expect("reqwest client"),
+        })
+    }
+
+    fn check_auth(&self, headers: &HeaderMap) -> bool {
+        if self.cfg.token.is_empty() {
+            return true;
+        }
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(|t| t == self.cfg.token)
+            .unwrap_or(false)
+    }
+}
+
+pub fn router(state: Arc<HubState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/workspaces", get(list_workspaces))
+        .route("/workspaces/{id}/call", post(call_workspace))
+        .route("/agent/register", post(agent_register))
+        .route("/agent/unregister", post(agent_unregister))
+        .route("/agent/poll", get(agent_poll))
+        .route("/agent/reply", post(agent_reply))
+        .route("/chat", post(chat_endpoint))
+        .route("/sessions", get(list_sessions))
+        .with_state(state)
+}
+
+pub async fn serve(host: &str, port: u16, cfg: HubConfig) -> Result<()> {
+    let state = HubState::new(cfg);
+    let app = router(state);
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    eprintln!("hermes-desk hub listening on http://{addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn health(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    let count = state.workspaces.lock().await.len();
+    Json(json!({
+        "ok": true,
+        "workspaces": count,
+        "backend": if state.cfg.echo_mode { "echo" } else { "hermes" }
+    }))
+}
+
+async fn list_workspaces(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let map = state.workspaces.lock().await;
+    let mut list: Vec<WorkspaceInfo> = map.values().map(|e| e.info.clone()).collect();
+    list.sort_by(|a, b| a.id.cmp(&b.id));
+    Json(json!({"ok": true, "workspaces": list})).into_response()
+}
+
+async fn agent_register(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let ws_id = slugify(
+        req.id
+            .as_deref()
+            .unwrap_or(&format!("{}-{}", req.host, req.name)),
+    );
+    let info = WorkspaceInfo {
+        id: ws_id.clone(),
+        name: req.name,
+        host: req.host,
+        os: req.os,
+        root: req.root,
+        read_only: req.read_only,
+        no_exec: req.no_exec,
+        last_seen: now_secs(),
+    };
+    let mut map = state.workspaces.lock().await;
+    if let Some(existing) = map.get_mut(&ws_id) {
+        existing.info = info.clone();
+    } else {
+        map.insert(
+            ws_id,
+            WorkspaceEntry {
+                info: info.clone(),
+                queue: VecDeque::new(),
+                notify: Arc::new(Notify::new()),
+                pending: HashMap::new(),
+            },
+        );
+    }
+    Json(json!({"ok": true, "workspace": info})).into_response()
+}
+
+#[derive(Deserialize)]
+struct UnregisterReq {
+    id: String,
+}
+
+async fn agent_unregister(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<UnregisterReq>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let mut map = state.workspaces.lock().await;
+    let removed = map.remove(&req.id).is_some();
+    Json(json!({"ok": true, "removed": removed})).into_response()
+}
+
+#[derive(Deserialize)]
+struct PollQuery {
+    id: String,
+    timeout: Option<u64>,
+}
+
+async fn agent_poll(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(q): Query<PollQuery>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let timeout = Duration::from_secs(q.timeout.unwrap_or(25).clamp(1, 60));
+    let notify = {
+        let mut map = state.workspaces.lock().await;
+        let Some(ws) = map.get_mut(&q.id) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "workspace not registered"}))).into_response();
+        };
+        ws.info.last_seen = now_secs();
+        if let Some(req) = ws.queue.pop_front() {
+            return Json(json!({"ok": true, "request": req})).into_response();
+        }
+        ws.notify.clone()
+    };
+
+    let _ = tokio::time::timeout(timeout, notify.notified()).await;
+    let mut map = state.workspaces.lock().await;
+    let Some(ws) = map.get_mut(&q.id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "workspace not registered"}))).into_response();
+    };
+    ws.info.last_seen = now_secs();
+    if let Some(req) = ws.queue.pop_front() {
+        Json(json!({"ok": true, "request": req})).into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    }
+}
+
+async fn agent_reply(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(resp): Json<ToolResponse>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let mut map = state.workspaces.lock().await;
+    if let Some(ws) = map.get_mut(&resp.workspace_id) {
+        if let Some(tx) = ws.pending.remove(&resp.req_id) {
+            let _ = tx.send(resp);
+            return Json(json!({"ok": true})).into_response();
+        }
+    }
+    (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "unknown request"}))).into_response()
+}
+
+async fn call_workspace(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<CallRequest>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut map = state.workspaces.lock().await;
+        let Some(ws) = map.get_mut(&ws_id) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "workspace not found"}))).into_response();
+        };
+        ws.pending.insert(req_id.clone(), tx);
+        ws.queue.push_back(ToolRequest {
+            req_id: req_id.clone(),
+            op: req.op,
+            args: req.args,
+        });
+        ws.notify.notify_one();
+    }
+
+    let timeout = Duration::from_secs(req.timeout.clamp(1, 600));
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": "agent disconnected"}))).into_response(),
+        Err(_) => {
+            let mut map = state.workspaces.lock().await;
+            if let Some(ws) = map.get_mut(&ws_id) {
+                ws.pending.remove(&req_id);
+            }
+            (StatusCode::GATEWAY_TIMEOUT, Json(json!({"ok": false, "error": "tool call timed out"}))).into_response()
+        }
+    }
+}
+
+fn build_workspace_context(ws: Option<&WorkspaceInfo>) -> String {
+    match ws {
+        Some(w) => format!(
+            "Active remote workspace: id='{}', name='{}', host='{}', os='{}', root='{}'. \
+             Use the remote_* MCP tools (remote_ls, remote_read, remote_write, remote_patch, \
+             remote_search, remote_exec, remote_git_diff, remote_git_status) with workspace='{}' \
+             to inspect, edit, and run commands directly on the user's machine.",
+            w.id, w.name, w.host, w.os, w.root, w.id
+        ),
+        None => "No remote workspace is currently mounted.".to_string(),
+    }
+}
+
+async fn chat_endpoint(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatRequest>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let ws_info = if let Some(ref wid) = req.workspace_id {
+        state.workspaces.lock().await.get(wid).map(|w| w.info.clone())
+    } else {
+        None
+    };
+    let session_key = req
+        .session_key
+        .clone()
+        .or_else(|| req.workspace_id.clone())
+        .unwrap_or_else(|| "default".to_string());
+    let context = build_workspace_context(ws_info.as_ref());
+
+    if state.cfg.echo_mode {
+        let ws_id = ws_info.as_ref().map(|w| w.id.as_str()).unwrap_or("none");
+        let reply = format!("[echo:{ws_id}] {}", req.message);
+        let sid = req.session_id.unwrap_or_else(|| format!("echo-{session_key}"));
+        if req.stream {
+            let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+            let reply_clone = reply.clone();
+            let sid_clone = sid.clone();
+            tokio::spawn(async move {
+                let delta = ChatEvent::Delta { content: reply_clone.clone() };
+                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&delta).unwrap()))).await;
+                let done = ChatEvent::Done { session_id: Some(sid_clone), reply: reply_clone };
+                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&done).unwrap()))).await;
+            });
+            return Sse::new(ReceiverStream::new(rx))
+                .keep_alive(KeepAlive::default())
+                .into_response();
+        }
+        return Json(json!({"ok": true, "reply": reply, "session_id": sid})).into_response();
+    }
+
+    if state.cfg.hermes_key.is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": "HERMES_API_KEY not configured on hub"})),
+        )
+            .into_response();
+    }
+
+    let existing_sid = match req.session_id.clone() {
+        Some(s) if !s.is_empty() => Some(s),
+        _ => state.sessions.lock().await.get(&session_key).cloned(),
+    };
+
+    let body = json!({
+        "model": "hermes-agent",
+        "stream": req.stream,
+        "messages": [
+            {"role": "system", "content": context},
+            {"role": "user", "content": req.message}
+        ]
+    });
+
+    let mut http_req = state
+        .http
+        .post(&state.cfg.hermes_url)
+        .bearer_auth(&state.cfg.hermes_key)
+        .header("X-Hermes-Session-Key", format!("desk-{}", slugify(&session_key)))
+        .json(&body);
+    if let Some(ref sid) = existing_sid {
+        http_req = http_req.header("X-Hermes-Session-Id", sid);
+    }
+
+    if !req.stream {
+        match http_req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let new_sid = resp
+                    .headers()
+                    .get("x-hermes-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from)
+                    .or(existing_sid);
+                if !status.is_success() {
+                    let detail = resp.text().await.unwrap_or_default();
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": format!("Hermes HTTP {status}: {detail}")}))).into_response();
+                }
+                let val: Value = resp.json().await.unwrap_or(json!({}));
+                let reply = val["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(ref sid) = new_sid {
+                    state.sessions.lock().await.insert(session_key, sid.clone());
+                }
+                Json(json!({"ok": true, "reply": reply, "session_id": new_sid})).into_response()
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+        }
+    } else {
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            let resp = match http_req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let ev = ChatEvent::Error { error: e.to_string() };
+                    let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                    return;
+                }
+            };
+            let new_sid = resp
+                .headers()
+                .get("x-hermes-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+                .or(existing_sid);
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let detail = resp.text().await.unwrap_or_default();
+                let ev = ChatEvent::Error { error: format!("Hermes HTTP {status}: {detail}") };
+                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                return;
+            }
+            if let Some(ref sid) = new_sid {
+                state_clone.sessions.lock().await.insert(session_key, sid.clone());
+            }
+            let mut full_reply = String::new();
+            let mut buf = String::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let Ok(bytes) = chunk else { break };
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim().to_string();
+                    buf.drain(..=pos);
+                    if let Some(data) = line.strip_prefix("data:") {
+                        let data = data.trim();
+                        if data == "[DONE]" || data.is_empty() {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(data) {
+                            if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+                                if !delta.is_empty() {
+                                    full_reply.push_str(delta);
+                                    let ev = ChatEvent::Delta { content: delta.to_string() };
+                                    let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let done = ChatEvent::Done { session_id: new_sid, reply: full_reply };
+            let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&done).unwrap()))).await;
+        });
+        Sse::new(ReceiverStream::new(rx))
+            .keep_alive(KeepAlive::default())
+            .into_response()
+    }
+}
+
+async fn list_sessions(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    }
+    let Some(ref db_path) = state.cfg.hermes_db else {
+        return Json(json!({"ok": true, "sessions": []})).into_response();
+    };
+    if !db_path.is_file() {
+        return Json(json!({"ok": true, "sessions": []})).into_response();
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return Json(json!({"ok": true, "sessions": []})).into_response();
+    };
+    let mut stmt = match conn.prepare(
+        "SELECT id, COALESCE(title, id), COALESCE(last_activity_at, started_at, 0), COALESCE(message_count, 0) \
+         FROM sessions WHERE source = 'api_server' AND COALESCE(archived, 0) = 0 \
+         ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 40",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Json(json!({"ok": true, "sessions": []})).into_response(),
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(SessionSummary {
+                session_id: r.get(0)?,
+                title: r.get(1)?,
+                updated_at: r.get(2)?,
+                message_count: r.get(3)?,
+            })
+        })
+        .ok()
+        .map(|it| it.filter_map(Result::ok).collect::<Vec<_>>())
+        .unwrap_or_default();
+    Json(json!({"ok": true, "sessions": rows})).into_response()
+}
