@@ -12,7 +12,7 @@ path = "src/main.rs"
 hermes-desk-core = { path = "../core" }
 hostname.workspace = true
 portable-pty = "0.9"
-vt100 = "0.15"
+hermes-desk-terminal = { path = "../terminal" }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "webp"] }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "d949f1f27a64b4b57fba12456c30ff377df851e2", features = ["json", "text-full"] }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "d949f1f27a64b4b57fba12456c30ff377df851e2", default-features = false, features = ["markdown", "syntax"] }

@@ -1,0 +1,15 @@
+[package]
+name = "hermes-desk-terminal"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+
+# Aspirated from OpenCode (Rune) `packages/desktop/crates/terminal`: the Ghostty-VT terminal
+# core (`libghostty-vt` v1.4.0, commit 83fb95624b) and its screen renderer. `build.rs` fetches
+# and builds the static library with Zig (or reuses the cached archive).
+
+[dependencies]
+memchr = "2"
+
+[build-dependencies]
+sha2 = "0.10"

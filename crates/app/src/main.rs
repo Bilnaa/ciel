@@ -179,6 +179,7 @@ struct TermSession {
     writer: Mutex<Box<dyn std::io::Write + Send>>,
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    vt: Arc<Mutex<hermes_desk_terminal::VtCore>>,
 }
 
 /// Rows/cols requested for the panel's PTY and VT parser.
@@ -208,6 +209,7 @@ fn app_shell() -> String {
 
 fn spawn_term_session(
     cwd: &str,
+    dark: bool,
     tx: Sender<UiEvent>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) -> std::result::Result<TermSession, String> {
@@ -229,18 +231,39 @@ fn spawn_term_session(
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let rows = TERM_ROWS;
     let cols = TERM_COLS;
+    let theme = if dark {
+        hermes_desk_terminal::TerminalTheme::opencode_dark()
+    } else {
+        hermes_desk_terminal::TerminalTheme::opencode_light()
+    };
+    let vt = Arc::new(Mutex::new(
+        hermes_desk_terminal::VtCore::new(cols, rows, 10_000, theme)?,
+    ));
+    let vt_thread = vt.clone();
     std::thread::spawn(move || {
         use std::io::Read;
-        // A real VT emulator builds the screen grid (cursor moves, carriage returns, erase
-        // sequences); the panel then renders the grid instead of a raw byte stream.
-        let mut parser = vt100::Parser::new(rows, cols, 0);
+        // Same Ghostty-VT core as OpenCode Desktop: the PTY bytes go through libghostty-vt and
+        // the panel renders the extracted screen rows, never the raw stream.
+        let vt = vt_thread;
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    parser.process(&buf[..n]);
-                    let chunk = parser.screen().contents();
+                    let chunk = {
+                        let Ok(mut core) = vt.lock() else { break };
+                        core.feed(&buf[..n]);
+                        let snap = core.snapshot();
+                        let rows = snap.rows as usize;
+                        let mut out = String::new();
+                        for i in 0..rows {
+                            if i > 0 {
+                                out.push('\n');
+                            }
+                            out.push_str(snap.line_text(i));
+                        }
+                        out.trim_end().to_string()
+                    };
                     if chunk.is_empty() {
                         continue;
                     }
@@ -260,6 +283,7 @@ fn spawn_term_session(
         writer: Mutex::new(writer),
         master: Mutex::new(pair.master),
         child: Mutex::new(child),
+        vt,
     })
 }
 
@@ -575,7 +599,12 @@ impl State {
                 .or_else(|| self.local_root())
                 .or_else(|| std::env::var("HOME").ok())
                 .unwrap_or_else(|| ".".to_string());
-            match spawn_term_session(&cwd, self.tx.clone(), self.waker.clone()) {
+            match spawn_term_session(
+                &cwd,
+                self.dark_override.unwrap_or(true),
+                self.tx.clone(),
+                self.waker.clone(),
+            ) {
                 Ok(sess) => {
                     self.term_session = Some(Arc::new(sess));
                     self.term_output.clear();
@@ -3791,9 +3820,23 @@ fn main() {
         ("term", |s: &mut State| {
             s.dark_override = Some(true);
             s.side_panel = Some(SidePanel::Terminal);
-            let mut parser = vt100::Parser::new(TERM_ROWS, TERM_COLS, 0);
-            parser.process(b"sh\r\nsh-3.2$ ls -la\r\n\x1b[36mfile\x1b[0m   readme.md\r\nsh-3.2$ ");
-            s.term_output = parser.screen().contents().trim_end().to_string();
+            let mut core = hermes_desk_terminal::VtCore::new(
+                TERM_COLS,
+                TERM_ROWS,
+                10_000,
+                hermes_desk_terminal::TerminalTheme::opencode_dark(),
+            )
+            .expect("vt core");
+            core.feed(b"/Users/nabil\r\n% ls -la\r\n\x1b[36mfile\x1b[0m   readme.md\r\n% ");
+            let snap = core.snapshot();
+            let mut out = String::new();
+            for i in 0..snap.rows as usize {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(snap.line_text(i));
+            }
+            s.term_output = out.trim_end().to_string();
             s.status = "1 workspace".to_string();
         }),
         ("newws", |s: &mut State| {
