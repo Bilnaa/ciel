@@ -169,7 +169,10 @@ pub async fn run_stdio(client: HubClient) -> Result<()> {
 async fn dispatch_tool(client: &HubClient, name: &str, args: Value) -> (bool, String) {
     if name == "remote_workspaces" {
         return match client.list_workspaces().await {
-            Ok(list) => (true, serde_json::to_string_pretty(&list).unwrap_or_default()),
+            Ok(list) => (
+                true,
+                serde_json::to_string_pretty(&list).unwrap_or_default(),
+            ),
             Err(e) => (false, e.to_string()),
         };
     }

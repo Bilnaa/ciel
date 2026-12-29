@@ -61,15 +61,25 @@ impl HyperlinkTable {
     fn intern(&mut self, uri: &str, shared: Option<&Arc<str>>) -> Option<u32> {
         if shared.is_none() && !std::mem::replace(&mut self.indexed, true) {
             for (i, existing) in self.uris.iter().enumerate() {
-                if let Ok(id) = u32::try_from(i) { self.index.insert(Arc::clone(existing), id); }
+                if let Ok(id) = u32::try_from(i) {
+                    self.index.insert(Arc::clone(existing), id);
+                }
             }
         }
-        if self.indexed && let Some(&id) = self.index.get(uri) { return Some(id); }
+        if self.indexed
+            && let Some(&id) = self.index.get(uri)
+        {
+            return Some(id);
+        }
         let next = self.total_bytes.checked_add(uri.len())?;
-        if self.uris.len() >= MAX_HYPERLINK_URIS || next > MAX_HYPERLINK_BYTES { return None; }
+        if self.uris.len() >= MAX_HYPERLINK_URIS || next > MAX_HYPERLINK_BYTES {
+            return None;
+        }
         let id = u32::try_from(self.uris.len()).ok()?;
         let arc: Arc<str> = shared.map_or_else(|| Arc::from(uri), Arc::clone);
-        if self.indexed { self.index.insert(Arc::clone(&arc), id); }
+        if self.indexed {
+            self.index.insert(Arc::clone(&arc), id);
+        }
         self.uris.push(arc);
         self.total_bytes = next;
         Some(id)
@@ -147,7 +157,10 @@ impl VtCore {
             Some(cached) if cached.cols == meta.cols && cached.rows == meta.rows => (
                 true,
                 cached.written != self.written,
-                cached.view.as_ref().is_some_and(|v| !v.truncated && !v.spans.is_empty()),
+                cached
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| !v.truncated && !v.spans.is_empty()),
             ),
             _ => (false, true, false),
         };
@@ -162,7 +175,8 @@ impl VtCore {
         let mut lru_dirty = false;
         while let Some(mut row) = rows.next_row() {
             let (id, row_dirty) = row.id_and_dirty();
-            let prev_hit = find_prev_viewport_row(&self.last_viewport_rows, row_idx, id, &mut scroll_delta);
+            let prev_hit =
+                find_prev_viewport_row(&self.last_viewport_rows, row_idx, id, &mut scroll_delta);
             let prev_row = prev_hit.map(|(_, r)| r);
             let reused = if !row_dirty || scroll_only {
                 prev_row.cloned().or_else(|| {
@@ -236,8 +250,9 @@ impl VtCore {
                                 self.cache_bytes_dirty = true;
                             }
                         } else if let Some(removed) = self.row_cache.remove(&id) {
-                            self.row_cache_bytes =
-                                self.row_cache_bytes.saturating_sub(removed.estimated_bytes());
+                            self.row_cache_bytes = self
+                                .row_cache_bytes
+                                .saturating_sub(removed.estimated_bytes());
                             lru_dirty = true;
                         }
                         arc
@@ -250,7 +265,10 @@ impl VtCore {
                 // `extract_row` deduplicates `Arc<TerminalRow>` without hashing hyperlink URIs, so
                 // an in-place overwrite with identical text/flags and a new OSC 8 URI reuses the
                 // `Arc` while leaving `row_dirty == true`; require `!row_dirty` when VT bytes ran.
-                let prev_linked = self.last_viewport_rows.get(row_idx).filter(|r| r.has_hyperlinks);
+                let prev_linked = self
+                    .last_viewport_rows
+                    .get(row_idx)
+                    .filter(|r| r.has_hyperlinks);
                 hyperlinks_reusable = match (prev_linked, curr_linked) {
                     (None, false) => true,
                     (Some(prev), true) => prev.id == id && (!row_dirty || !vt_written),
@@ -258,14 +276,24 @@ impl VtCore {
                 };
                 if !hyperlinks_reusable && can_shift_links {
                     for (i, r) in screen_rows.iter().enumerate() {
-                        if r.has_hyperlinks && let Ok(u) = u16::try_from(i) && u < meta.rows { reuse_links.push((u, u)); }
+                        if r.has_hyperlinks
+                            && let Ok(u) = u16::try_from(i)
+                            && u < meta.rows
+                        {
+                            reuse_links.push((u, u));
+                        }
                     }
                 }
             }
-            if !hyperlinks_reusable && can_shift_links && curr_linked && (!row_dirty || !vt_written)
-                && let Some((prev_idx, prev)) = prev_hit && prev.has_hyperlinks
+            if !hyperlinks_reusable
+                && can_shift_links
+                && curr_linked
+                && (!row_dirty || !vt_written)
+                && let Some((prev_idx, prev)) = prev_hit
+                && prev.has_hyperlinks
                 && let (Ok(new_u), Ok(prev_u)) = (u16::try_from(row_idx), u16::try_from(prev_idx))
-                && new_u < meta.rows && prev_u < meta.rows
+                && new_u < meta.rows
+                && prev_u < meta.rows
                 && reuse_links.last().is_none_or(|&(_, p)| prev_u > p)
             {
                 reuse_links.push((new_u, prev_u));
@@ -328,7 +356,14 @@ impl VtCore {
                     && !prev.bg_spans.iter().any(|s| s.selected)
                 {
                     let id = prev.id;
-                    cache_row(&mut self.row_cache, &mut self.row_lru, &mut self.row_cache_bytes, id, prev, cache_cap);
+                    cache_row(
+                        &mut self.row_cache,
+                        &mut self.row_lru,
+                        &mut self.row_cache_bytes,
+                        id,
+                        prev,
+                        cache_cap,
+                    );
                     self.cache_bytes_dirty = true;
                 }
             }
@@ -337,8 +372,9 @@ impl VtCore {
                 if !row_still_visible(&screen_rows, prev_idx, prev.id, scroll_delta)
                     && let Some(removed) = self.row_cache.remove(&prev.id)
                 {
-                    self.row_cache_bytes =
-                        self.row_cache_bytes.saturating_sub(removed.estimated_bytes());
+                    self.row_cache_bytes = self
+                        .row_cache_bytes
+                        .saturating_sub(removed.estimated_bytes());
                     lru_dirty = true;
                 }
             }
@@ -347,7 +383,12 @@ impl VtCore {
             self.row_lru.retain(|id| self.row_cache.contains_key(id));
             self.cache_bytes_dirty = true;
         }
-        if evict_row_cache(&mut self.row_cache, &mut self.row_lru, &mut self.row_cache_bytes, cache_cap) {
+        if evict_row_cache(
+            &mut self.row_cache,
+            &mut self.row_lru,
+            &mut self.row_cache_bytes,
+            cache_cap,
+        ) {
             if term_meta.viewport_active && self.row_cache.capacity() > ACTIVE_ROW_CACHE_CAP * 2 {
                 self.row_cache.shrink_to(ACTIVE_ROW_CACHE_CAP);
                 self.row_lru.shrink_to(ACTIVE_ROW_CACHE_CAP);
@@ -358,7 +399,12 @@ impl VtCore {
         self.last_viewport_rows.clone_from(&screen_rows);
         self.snapshot_dirty = SnapshotDirty::Clean;
 
-        let find = self.find_view(meta.cols, meta.rows, term_meta.scrollbar.offset, term_meta.scrollbar.total);
+        let find = self.find_view(
+            meta.cols,
+            meta.rows,
+            term_meta.scrollbar.offset,
+            term_meta.scrollbar.total,
+        );
         let marks = if self.marks.is_empty() {
             Vec::new()
         } else {
@@ -375,13 +421,13 @@ impl VtCore {
         let hyperlinks = if !any_hyperlinks {
             self.last_hyperlinks = None;
             None
-        } else if hyperlinks_reusable
-            && let Some(cached) = self.last_hyperlinks.as_mut()
-        {
+        } else if hyperlinks_reusable && let Some(cached) = self.last_hyperlinks.as_mut() {
             cached.written = self.written;
             cached.view.as_ref().map(Arc::clone)
         } else {
-            let prev_view = self.last_hyperlinks.as_ref()
+            let prev_view = self
+                .last_hyperlinks
+                .as_ref()
                 .filter(|_| can_reuse_shifted)
                 .and_then(|c| c.view.as_deref().filter(|v| !v.truncated));
             let view = self.extract_hyperlinks(&screen_rows, meta.rows, prev_view, &reuse_links);
@@ -470,19 +516,45 @@ impl VtCore {
                 truncated = true;
                 break;
             }
-            if let Some(prev) = prev && let Some(&(nr, prev_row)) = reuse.get(reuse_pos) && nr == row_u16 {
+            if let Some(prev) = prev
+                && let Some(&(nr, prev_row)) = reuse.get(reuse_pos)
+                && nr == row_u16
+            {
                 reuse_pos += 1;
-                while let Some(s) = prev.spans.get(cached_pos) && s.row < prev_row { cached_pos += 1; }
-                while let Some(s) = prev.spans.get(cached_pos) && s.row == prev_row {
+                while let Some(s) = prev.spans.get(cached_pos)
+                    && s.row < prev_row
+                {
                     cached_pos += 1;
-                    if spans.len() >= MAX_HYPERLINK_SPANS { truncated = true; break 'rows; }
-                    let Some(slot) = remap.get_mut(s.uri as usize) else { truncated = true; continue; };
+                }
+                while let Some(s) = prev.spans.get(cached_pos)
+                    && s.row == prev_row
+                {
+                    cached_pos += 1;
+                    if spans.len() >= MAX_HYPERLINK_SPANS {
+                        truncated = true;
+                        break 'rows;
+                    }
+                    let Some(slot) = remap.get_mut(s.uri as usize) else {
+                        truncated = true;
+                        continue;
+                    };
                     if *slot == u32::MAX {
-                        let Some(id) = prev.uris.get(s.uri as usize).and_then(|u| table.intern(u, Some(u)))
-                        else { truncated = true; continue; };
+                        let Some(id) = prev
+                            .uris
+                            .get(s.uri as usize)
+                            .and_then(|u| table.intern(u, Some(u)))
+                        else {
+                            truncated = true;
+                            continue;
+                        };
                         *slot = id;
                     }
-                    spans.push(HyperlinkSpan { row: row_u16, start: s.start, end: s.end, uri: *slot });
+                    spans.push(HyperlinkSpan {
+                        row: row_u16,
+                        start: s.start,
+                        end: s.end,
+                        uri: *slot,
+                    });
                 }
                 continue;
             }
@@ -496,7 +568,10 @@ impl VtCore {
                 };
                 let uri = match self
                     .term
-                    .grid_ref(GridPoint::Viewport { col: col_u16, row: row_u16 })
+                    .grid_ref(GridPoint::Viewport {
+                        col: col_u16,
+                        row: row_u16,
+                    })
                     .map_or(HyperlinkRead::None, |r| r.hyperlink_uri_into(&mut buf))
                 {
                     HyperlinkRead::None => continue,
@@ -518,8 +593,16 @@ impl VtCore {
                     truncated = true;
                     break 'rows;
                 }
-                let Some(uri_id) = table.intern(uri, None) else { truncated = true; continue; };
-                spans.push(HyperlinkSpan { row: row_u16, start: col_u16, end: col_u16, uri: uri_id });
+                let Some(uri_id) = table.intern(uri, None) else {
+                    truncated = true;
+                    continue;
+                };
+                spans.push(HyperlinkSpan {
+                    row: row_u16,
+                    start: col_u16,
+                    end: col_u16,
+                    uri: uri_id,
+                });
             }
         }
 

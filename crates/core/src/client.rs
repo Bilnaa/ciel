@@ -37,7 +37,11 @@ impl HubClient {
     }
 
     pub async fn health(&self) -> Result<Value> {
-        let resp = self.http.get(format!("{}/health", self.base_url)).send().await?;
+        let resp = self
+            .http
+            .get(format!("{}/health", self.base_url))
+            .send()
+            .await?;
         Ok(resp.json().await?)
     }
 
@@ -66,7 +70,10 @@ impl HubClient {
 
     pub async fn unregister(&self, ws_id: &str) -> Result<()> {
         let _ = self
-            .auth(self.http.post(format!("{}/agent/unregister", self.base_url)))
+            .auth(
+                self.http
+                    .post(format!("{}/agent/unregister", self.base_url)),
+            )
             .json(&json!({"id": ws_id}))
             .send()
             .await;
@@ -134,7 +141,9 @@ impl HubClient {
             return Err(anyhow!("session-title HTTP {}", resp.status()));
         }
         let v: Value = resp.json().await?;
-        Ok(v.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
+        Ok(v.get("title")
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string()))
     }
 
     pub async fn chat_stream<F>(&self, req: &ChatRequest, mut on_event: F) -> Result<Option<String>>
@@ -168,7 +177,11 @@ impl HubClient {
                         continue;
                     }
                     if let Ok(ev) = serde_json::from_str::<ChatEvent>(data) {
-                        if let ChatEvent::Done { session_id: ref sid, .. } = ev {
+                        if let ChatEvent::Done {
+                            session_id: ref sid,
+                            ..
+                        } = ev
+                        {
                             session_id = sid.clone();
                         }
                         on_event(ev);

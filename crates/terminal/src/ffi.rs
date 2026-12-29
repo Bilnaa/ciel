@@ -320,19 +320,28 @@ impl GhosttyTerminalScrollViewport {
     pub fn delta(delta: isize) -> Self {
         let mut value = GhosttyTerminalScrollViewportValue { _padding: [0; 2] };
         value.delta = delta;
-        Self { tag: GHOSTTY_SCROLL_VIEWPORT_DELTA, value }
+        Self {
+            tag: GHOSTTY_SCROLL_VIEWPORT_DELTA,
+            value,
+        }
     }
 
     pub fn row(row: usize) -> Self {
         let mut value = GhosttyTerminalScrollViewportValue { _padding: [0; 2] };
         value.row = row;
-        Self { tag: GHOSTTY_SCROLL_VIEWPORT_ROW, value }
+        Self {
+            tag: GHOSTTY_SCROLL_VIEWPORT_ROW,
+            value,
+        }
     }
 
     pub fn delta_prompt(delta_prompt: isize) -> Self {
         let mut value = GhosttyTerminalScrollViewportValue { _padding: [0; 2] };
         value.delta_prompt = delta_prompt;
-        Self { tag: GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT, value }
+        Self {
+            tag: GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT,
+            value,
+        }
     }
 }
 

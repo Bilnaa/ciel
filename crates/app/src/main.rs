@@ -9,9 +9,9 @@ use hermes_desk_core::config::Config;
 use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, Easing, El, Family, GridRow, Icon, Key, KeyEvent,
-    LoopSpec, Phase, ScrollSpec, Shadow, PointerPress, Span, TextEdit, TextStyle, Transition, Tx,
-    Waker, col, el, icon, row, rule, text, text_input,
+    col, el, icon, row, rule, text, text_input, App, AppSpec, Color, Cursor, Cx, Drag, Easing, El,
+    Family, GridRow, Icon, Key, KeyEvent, LoopSpec, Phase, PointerPress, ScrollSpec, Shadow, Span,
+    TextEdit, TextStyle, Transition, Tx, Waker,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -88,7 +88,12 @@ enum ContextMenuTarget {
 }
 
 fn run_git(root: &str, args: &[&str]) -> String {
-    match std::process::Command::new("git").arg("-C").arg(root).args(args).output() {
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+    {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
         Err(e) => format!("git unavailable: {e}"),
@@ -152,11 +157,15 @@ fn split_media(content: &str) -> (String, Vec<String>) {
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("MEDIA:") {
-            let path = rest.trim().trim_matches(|c| c == '`' || c == '"' || c == '\'');
-            if !path.is_empty() && !path.starts_with("http://") && !path.starts_with("https://") {
-                if !media.iter().any(|m| m == path) {
-                    media.push(path.to_string());
-                }
+            let path = rest
+                .trim()
+                .trim_matches(|c| c == '`' || c == '"' || c == '\'');
+            if !path.is_empty()
+                && !path.starts_with("http://")
+                && !path.starts_with("https://")
+                && !media.iter().any(|m| m == path)
+            {
+                media.push(path.to_string());
             }
             continue;
         }
@@ -209,8 +218,18 @@ enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
     ChatDelta(String),
-    ToolStart { call_id: Option<String>, tool: String, preview: String },
-    ToolComplete { call_id: Option<String>, tool: String, duration: f64, error: bool, preview: String },
+    ToolStart {
+        call_id: Option<String>,
+        tool: String,
+        preview: String,
+    },
+    ToolComplete {
+        call_id: Option<String>,
+        tool: String,
+        duration: f64,
+        error: bool,
+        preview: String,
+    },
     Reasoning(String),
     ChatDone {
         session_id: Option<String>,
@@ -218,9 +237,21 @@ enum UiEvent {
         output_tokens: u64,
     },
     ChatError(String),
-    MediaLoaded { path: String, state: MediaState },
-    SessionTitle { session_id: String, title: String },
-    TermOutput { cmd: String, output: String, exit_code: i32 },
+    MediaLoaded {
+        path: String,
+        state: MediaState,
+    },
+    SessionTitle {
+        session_id: String,
+        title: String,
+    },
+    /// Legacy one-shot terminal output, kept for the non-interactive pane.
+    #[allow(dead_code)]
+    TermOutput {
+        cmd: String,
+        output: String,
+        exit_code: i32,
+    },
     TermChunk(Arc<hermes_desk_terminal::TerminalSnapshot>),
 }
 
@@ -357,7 +388,10 @@ fn term_char_to_ghostty_key(ch: char) -> (hermes_desk_terminal::GhosttyKey, u32)
     if lower.is_ascii_lowercase() {
         return (TERM_LETTERS[usize::from(lower as u8 - b'a')], lower as u32);
     }
-    if let Some(d) = ch.to_digit(10).or_else(|| TERM_SHIFTED_DIGITS.find(ch).map(|i| i as u32)) {
+    if let Some(d) = ch
+        .to_digit(10)
+        .or_else(|| TERM_SHIFTED_DIGITS.find(ch).map(|i| i as u32))
+    {
         return (TERM_DIGITS[d as usize], '0' as u32 + d);
     }
     let (gk, base) = match ch {
@@ -428,7 +462,11 @@ fn term_metrics() -> TermMetrics {
         .unwrap_or(base.size * 0.6);
     let cell_w = advance.round().max(1.0);
     let cell_h = base.line_px();
-    TermMetrics { style: base.tracking(cell_w - advance), cell_w, cell_h }
+    TermMetrics {
+        style: base.tracking(cell_w - advance),
+        cell_w,
+        cell_h,
+    }
 }
 
 fn term_color(c: hermes_desk_terminal::Rgb) -> Color {
@@ -493,7 +531,13 @@ fn term_grid_row(
                 if flags.contains(CellFlags::ITALIC) {
                     cell_style.italic = true;
                 }
-                pinned.push((col_idx, u16::from(cell.width.max(1)), row.cell_string(cell), cell_style, fg));
+                pinned.push((
+                    col_idx,
+                    u16::from(cell.width.max(1)),
+                    row.cell_string(cell),
+                    cell_style,
+                    fg,
+                ));
             }
             continue;
         }
@@ -568,108 +612,116 @@ fn term_rgb(c: Color) -> hermes_desk_terminal::Rgb {
 /// The terminal screen as one `rune::grid` element (caret at the snapshot cursor), the same
 /// layout OpenCode's terminal pane paints, minus scrollback beyond the viewport.
 fn term_view_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-            let Some(sess) = s.term_session.clone() else { return false };
-            // ⌘-chords belong to the app except ⌘C on a selection, which copies like OpenCode's
-            // `Bind::CopySelection`.
-            if ev.mods.cmd && !ev.mods.ctrl {
-                match ev.key {
-                    Key::Command('c') => {
-                        let text = match sess.vt.lock() {
-                            Ok(core) => core.selected_text(),
-                            Err(_) => None,
-                        };
-                        if let Some(t) = text {
-                            if !t.is_empty() {
-                                tx.copy(t);
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                    Key::Command('v') => {
-                        tx.read_clipboard(|s: &mut State, content, _tx| {
-                            s.paste_into_term(content.text().to_owned());
-                        });
+    let Some(sess) = s.term_session.clone() else {
+        return false;
+    };
+    // ⌘-chords belong to the app except ⌘C on a selection, which copies like OpenCode's
+    // `Bind::CopySelection`.
+    if ev.mods.cmd && !ev.mods.ctrl {
+        match ev.key {
+            Key::Command('c') => {
+                let text = match sess.vt.lock() {
+                    Ok(core) => core.selected_text(),
+                    Err(_) => None,
+                };
+                if let Some(t) = text {
+                    if !t.is_empty() {
+                        tx.copy(t);
                         return true;
                     }
-                    _ => return false,
                 }
+                return false;
             }
-            let Some(ki) = term_key_input(ev) else { return false };
-            let bytes = match sess.vt.lock() {
-                Ok(mut core) => core.encode_key(&ki),
-                Err(_) => return false,
-            };
-            drop(sess);
-            s.send_term_bytes(&bytes);
-            true
+            Key::Command('v') => {
+                tx.read_clipboard(|s: &mut State, content, _tx| {
+                    s.paste_into_term(content.text().to_owned());
+                });
+                return true;
+            }
+            _ => return false,
         }
+    }
+    let Some(ki) = term_key_input(ev) else {
+        return false;
+    };
+    let bytes = match sess.vt.lock() {
+        Ok(mut core) => core.encode_key(&ki),
+        Err(_) => return false,
+    };
+    drop(sess);
+    s.send_term_bytes(&bytes);
+    true
+}
 
 fn term_view_wheel(s: &mut State, w: rune::WheelEvent, _tx: &mut Tx) -> bool {
-        let Some(sess) = s.term_session.clone() else { return false };
-        if w.dy.abs() < f32::EPSILON && w.dx.abs() < f32::EPSILON {
-            return false;
-        }
-        let m = term_metrics();
-        // OpenCode `grid/pointer.rs` (`scroll_by_px`): accumulate pixel deltas, scroll whole lines.
-        let step = m.cell_h * 3.0;
-        let accum = s.term_scroll_accum + w.dy;
-        let lines = (accum / step).trunc() as isize;
-        s.term_scroll_accum = accum - (lines as f32) * step;
-        if lines == 0 {
-            return true;
-        }
-        let Ok(mut core) = sess.vt.lock() else { return true };
-        let snap = match s.term_screen.as_ref() {
-            Some(sn) => (sn.alt_screen, sn.mouse_tracking, sn.cols, sn.rows),
-            None => return true,
+    let Some(sess) = s.term_session.clone() else {
+        return false;
+    };
+    if w.dy.abs() < f32::EPSILON && w.dx.abs() < f32::EPSILON {
+        return false;
+    }
+    let m = term_metrics();
+    // OpenCode `grid/pointer.rs` (`scroll_by_px`): accumulate pixel deltas, scroll whole lines.
+    let step = m.cell_h * 3.0;
+    let accum = s.term_scroll_accum + w.dy;
+    let lines = (accum / step).trunc() as isize;
+    s.term_scroll_accum = accum - (lines as f32) * step;
+    if lines == 0 {
+        return true;
+    }
+    let Ok(mut core) = sess.vt.lock() else {
+        return true;
+    };
+    let snap = match s.term_screen.as_ref() {
+        Some(sn) => (sn.alt_screen, sn.mouse_tracking, sn.cols, sn.rows),
+        None => return true,
+    };
+    let (alt, tracking, cols, rows) = snap;
+    if tracking && !w.mods.shift {
+        // Mouse reporting: the wheel goes to the program, like a hardware terminal.
+        let btn = if lines > 0 {
+            hermes_desk_terminal::MouseBtn::WheelUp
+        } else {
+            hermes_desk_terminal::MouseBtn::WheelDown
         };
-        let (alt, tracking, cols, rows) = snap;
-        if tracking && !w.mods.shift {
-            // Mouse reporting: the wheel goes to the program, like a hardware terminal.
-            let btn = if lines > 0 {
-                hermes_desk_terminal::MouseBtn::WheelUp
-            } else {
-                hermes_desk_terminal::MouseBtn::WheelDown
-            };
-            for _ in 0..lines.unsigned_abs().min(10) {
-                let bytes = core.encode_mouse(hermes_desk_terminal::MouseInput {
-                    x_px: w.x.clamp(0.0, f32::from(cols) * m.cell_w),
-                    y_px: w.y.clamp(0.0, f32::from(rows) * m.cell_h),
-                    kind: hermes_desk_terminal::MouseKind::Press,
-                    button: btn,
-                    shift: w.mods.shift,
-                    ctrl: w.mods.ctrl,
-                    alt: w.mods.alt,
-                    cmd: w.mods.cmd,
-                });
-                drop(core);
-                s.send_term_bytes(&bytes);
-                core = match sess.vt.lock() {
-                    Ok(c) => c,
-                    Err(_) => return true,
-                };
-            }
-        } else if alt {
-            // Alternate screen has no scrollback: arrows, as xterm's alternate scroll (`?1007`).
-            let key = if lines > 0 {
-                hermes_desk_terminal::GhosttyKey::ArrowUp
-            } else {
-                hermes_desk_terminal::GhosttyKey::ArrowDown
-            };
-            let mut bytes = Vec::new();
-            for _ in 0..lines.unsigned_abs().min(50) {
-                bytes.extend(core.encode_key(&hermes_desk_terminal::KeyInput::press(key)));
-            }
+        for _ in 0..lines.unsigned_abs().min(10) {
+            let bytes = core.encode_mouse(hermes_desk_terminal::MouseInput {
+                x_px: w.x.clamp(0.0, f32::from(cols) * m.cell_w),
+                y_px: w.y.clamp(0.0, f32::from(rows) * m.cell_h),
+                kind: hermes_desk_terminal::MouseKind::Press,
+                button: btn,
+                shift: w.mods.shift,
+                ctrl: w.mods.ctrl,
+                alt: w.mods.alt,
+                cmd: w.mods.cmd,
+            });
             drop(core);
             s.send_term_bytes(&bytes);
-            return true;
-        } else {
-            core.scroll(hermes_desk_terminal::ScrollOp::Delta(-lines));
+            core = match sess.vt.lock() {
+                Ok(c) => c,
+                Err(_) => return true,
+            };
         }
-        s.term_screen = Some(core.snapshot());
-        true
+    } else if alt {
+        // Alternate screen has no scrollback: arrows, as xterm's alternate scroll (`?1007`).
+        let key = if lines > 0 {
+            hermes_desk_terminal::GhosttyKey::ArrowUp
+        } else {
+            hermes_desk_terminal::GhosttyKey::ArrowDown
+        };
+        let mut bytes = Vec::new();
+        for _ in 0..lines.unsigned_abs().min(50) {
+            bytes.extend(core.encode_key(&hermes_desk_terminal::KeyInput::press(key)));
+        }
+        drop(core);
+        s.send_term_bytes(&bytes);
+        return true;
+    } else {
+        core.scroll(hermes_desk_terminal::ScrollOp::Delta(-lines));
     }
+    s.term_screen = Some(core.snapshot());
+    true
+}
 
 fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Color) -> El {
     let m = term_metrics();
@@ -692,16 +744,17 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
         .key("panel-term-surface")
         .w_full()
         .focusable(true)
-        .on_drag(
-        move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
-            let Some(sess) = s.term_session.clone() else { return };
-            let Some(dims) = s.term_screen.as_ref().map(|sc| (sc.cols, sc.rows)) else { return };
+        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            let Some(sess) = s.term_session.clone() else {
+                return;
+            };
+            let Some(dims) = s.term_screen.as_ref().map(|sc| (sc.cols, sc.rows)) else {
+                return;
+            };
             let (cols, rows) = dims;
-            let point = |x: f32, y: f32| {
-                hermes_desk_terminal::GridPoint::Viewport {
-                    col: ((x / cell_w).floor().max(0.0) as u16).min(cols.saturating_sub(1)),
-                    row: ((y / cell_h).floor().max(0.0) as u16).min(rows.saturating_sub(1)),
-                }
+            let point = |x: f32, y: f32| hermes_desk_terminal::GridPoint::Viewport {
+                col: ((x / cell_w).floor().max(0.0) as u16).min(cols.saturating_sub(1)),
+                row: ((y / cell_h).floor().max(0.0) as u16).min(rows.saturating_sub(1)),
             };
             let Ok(mut core) = sess.vt.lock() else { return };
             match d.phase {
@@ -741,8 +794,7 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
                 }
             }
             s.term_screen = Some(core.snapshot());
-        },
-    );
+        });
     let cursor_row = snap.cursor.row as usize;
     if snap.cursor.visible && snap.cursor.in_viewport && cursor_row < last {
         g = g
@@ -779,9 +831,14 @@ fn spawn_term_session(
     tx: Sender<UiEvent>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) -> std::result::Result<TermSession, String> {
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     let pair = native_pty_system()
-        .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
+        .openpty(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
         .map_err(|e| e.to_string())?;
     let shell = app_shell();
     let mut cmd = CommandBuilder::new(&shell);
@@ -808,9 +865,9 @@ fn spawn_term_session(
     theme.bg = term_rgb(k.c.bg_base);
     theme.fg = term_rgb(k.c.text_base);
     theme.cursor = theme.fg;
-    let vt = Arc::new(Mutex::new(
-        hermes_desk_terminal::VtCore::new(cols, rows, 10_000, theme)?,
-    ));
+    let vt = Arc::new(Mutex::new(hermes_desk_terminal::VtCore::new(
+        cols, rows, 10_000, theme,
+    )?));
     let vt_thread = vt.clone();
     std::thread::spawn(move || {
         use std::io::Read;
@@ -1149,16 +1206,27 @@ impl State {
                 self.panel_body = if diff.trim().is_empty() {
                     format!("```\n{}\n```\n\nNo changes.", status.trim_end())
                 } else {
-                    format!("```\n{}\n```\n\n```diff\n{}\n```", status.trim_end(), diff.trim_end())
+                    format!(
+                        "```\n{}\n```\n\n```diff\n{}\n```",
+                        status.trim_end(),
+                        diff.trim_end()
+                    )
                 };
             }
             (SidePanel::Files, Some(r)) => {
-                let out = run_git(&r, &["ls-files", "--cached", "--others", "--exclude-standard"]);
+                let out = run_git(
+                    &r,
+                    &["ls-files", "--cached", "--others", "--exclude-standard"],
+                );
                 self.panel_files = out.lines().take(500).map(str::to_string).collect();
             }
             (SidePanel::File(f), Some(r)) => {
                 let path = std::path::Path::new(&r).join(f);
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_string();
                 self.panel_body = match std::fs::read(&path) {
                     Ok(b) if b.len() > 400_000 => "File too large to preview.".to_string(),
                     Ok(b) => match String::from_utf8(b) {
@@ -1197,7 +1265,8 @@ impl State {
                 true
             }
             Err(e) => {
-                self.term_output.push_str(&format!("Cannot start shell: {e}\n"));
+                self.term_output
+                    .push_str(&format!("Cannot start shell: {e}\n"));
                 false
             }
         }
@@ -1221,13 +1290,15 @@ impl State {
     /// OpenCode's terminal surface does when its pane changes size.
     fn apply_term_size(&mut self, w: f32, h: f32) {
         let m = term_metrics();
-        let cols = ((w - 20.0) / m.cell_w).floor().max(20.0).min(400.0) as u16;
-        let rows = ((h - 16.0) / m.cell_h).floor().max(4.0).min(200.0) as u16;
+        let cols = ((w - 20.0) / m.cell_w).floor().clamp(20.0, 400.0) as u16;
+        let rows = ((h - 16.0) / m.cell_h).floor().clamp(4.0, 200.0) as u16;
         if (cols, rows) == self.term_size {
             return;
         }
         self.term_size = (cols, rows);
-        let Some(sess) = self.term_session.clone() else { return };
+        let Some(sess) = self.term_session.clone() else {
+            return;
+        };
         if let Ok(mut core) = sess.vt.lock() {
             core.resize(cols, rows, m.cell_w as u32, m.cell_h as u32);
             self.term_screen = Some(core.snapshot());
@@ -1252,7 +1323,9 @@ impl State {
         if text.is_empty() {
             return;
         }
-        let Some(sess) = self.term_session.clone() else { return };
+        let Some(sess) = self.term_session.clone() else {
+            return;
+        };
         let Ok(mut core) = sess.vt.lock() else { return };
         let bracketed = core.snapshot().bracketed_paste;
         match term_paste_judge(&text, bracketed) {
@@ -1269,8 +1342,12 @@ impl State {
     }
 
     fn confirm_term_paste(&mut self) {
-        let Some(text) = self.term_pending_paste.take() else { return };
-        let Some(sess) = self.term_session.clone() else { return };
+        let Some(text) = self.term_pending_paste.take() else {
+            return;
+        };
+        let Some(sess) = self.term_session.clone() else {
+            return;
+        };
         let bytes = match sess.vt.lock() {
             Ok(core) => core.encode_paste(&text),
             Err(_) => return,
@@ -1321,7 +1398,11 @@ impl State {
     fn click_session(&mut self, idx: usize, shift: bool, cmd: bool) {
         if shift {
             let anchor = self.selection_anchor.unwrap_or(self.active_session);
-            let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+            let (lo, hi) = if anchor <= idx {
+                (anchor, idx)
+            } else {
+                (idx, anchor)
+            };
             self.selected_sessions.clear();
             for i in lo..=hi {
                 if i < self.sessions.len() {
@@ -1665,16 +1746,36 @@ impl State {
                             }
                         }
                     }
-                    ChatEvent::ToolStart { call_id, tool, preview } => {
-                        let _ = tx.send(UiEvent::ToolStart { call_id, tool, preview });
+                    ChatEvent::ToolStart {
+                        call_id,
+                        tool,
+                        preview,
+                    } => {
+                        let _ = tx.send(UiEvent::ToolStart {
+                            call_id,
+                            tool,
+                            preview,
+                        });
                         if let Ok(g) = waker.lock() {
                             if let Some(w) = g.as_ref() {
                                 w();
                             }
                         }
                     }
-                    ChatEvent::ToolComplete { call_id, tool, duration, error, preview } => {
-                        let _ = tx.send(UiEvent::ToolComplete { call_id, tool, duration, error, preview });
+                    ChatEvent::ToolComplete {
+                        call_id,
+                        tool,
+                        duration,
+                        error,
+                        preview,
+                    } => {
+                        let _ = tx.send(UiEvent::ToolComplete {
+                            call_id,
+                            tool,
+                            duration,
+                            error,
+                            preview,
+                        });
                         if let Ok(g) = waker.lock() {
                             if let Some(w) = g.as_ref() {
                                 w();
@@ -1692,7 +1793,11 @@ impl State {
                     ChatEvent::Error { error } => {
                         let _ = tx.send(UiEvent::ChatError(error));
                     }
-                    ChatEvent::Done { input_tokens, output_tokens, .. } => {
+                    ChatEvent::Done {
+                        input_tokens,
+                        output_tokens,
+                        ..
+                    } => {
                         done_in = input_tokens;
                         done_out = output_tokens;
                     }
@@ -1768,7 +1873,8 @@ impl State {
                 Ok(bytes) => match image::load_from_memory(&bytes) {
                     Ok(img) => {
                         let img = if img.width() > 1600 {
-                            let h = (1600u64 * img.height() as u64 / img.width().max(1) as u64) as u32;
+                            let h =
+                                (1600u64 * img.height() as u64 / img.width().max(1) as u64) as u32;
                             img.resize(1600, h.max(1), image::imageops::FilterType::Lanczos3)
                         } else {
                             img
@@ -1863,7 +1969,11 @@ impl State {
                     }
                     self.status = "Writing".to_string();
                 }
-                UiEvent::ToolStart { call_id, tool, preview } => {
+                UiEvent::ToolStart {
+                    call_id,
+                    tool,
+                    preview,
+                } => {
                     self.status = tool_running_label(&tool);
                     if let Some(last) = self.current_session_mut().messages.last_mut() {
                         last.tools.push(ToolStep {
@@ -1876,12 +1986,24 @@ impl State {
                         });
                     }
                 }
-                UiEvent::ToolComplete { call_id, tool, duration, error, preview } => {
+                UiEvent::ToolComplete {
+                    call_id,
+                    tool,
+                    duration,
+                    error,
+                    preview,
+                } => {
                     if let Some(last) = self.current_session_mut().messages.last_mut() {
                         let target = if let Some(ref cid) = call_id {
-                            last.tools.iter_mut().rev().find(|t| t.call_id.as_deref() == Some(cid.as_str()))
+                            last.tools
+                                .iter_mut()
+                                .rev()
+                                .find(|t| t.call_id.as_deref() == Some(cid.as_str()))
                         } else {
-                            last.tools.iter_mut().rev().find(|t| t.running && t.tool == tool)
+                            last.tools
+                                .iter_mut()
+                                .rev()
+                                .find(|t| t.running && t.tool == tool)
                         };
                         if let Some(step) = target {
                             step.running = false;
@@ -1903,7 +2025,11 @@ impl State {
                     }
                     self.status = "Thinking".to_string();
                 }
-                UiEvent::ChatDone { session_id: sid, input_tokens, output_tokens } => {
+                UiEvent::ChatDone {
+                    session_id: sid,
+                    input_tokens,
+                    output_tokens,
+                } => {
                     let elapsed = self
                         .stream_started
                         .take()
@@ -1951,10 +2077,16 @@ impl State {
                 UiEvent::TermChunk(snap) => {
                     self.term_screen = Some(snap);
                 }
-                UiEvent::TermOutput { cmd, output, exit_code } => {
+                UiEvent::TermOutput {
+                    cmd,
+                    output,
+                    exit_code,
+                } => {
                     self.term_running = false;
-                    self.term_output.push_str(&format!("$ {cmd}
-"));
+                    self.term_output.push_str(&format!(
+                        "$ {cmd}
+"
+                    ));
                     if !output.is_empty() {
                         self.term_output.push_str(&output);
                         if !output.ends_with('\n') {
@@ -1962,8 +2094,10 @@ impl State {
                         }
                     }
                     if exit_code != 0 {
-                        self.term_output.push_str(&format!("[exit {exit_code}]
-"));
+                        self.term_output.push_str(&format!(
+                            "[exit {exit_code}]
+"
+                        ));
                     }
                     if self.term_output.len() > 80_000 {
                         let cut = self.term_output.len() - 60_000;
@@ -2060,7 +2194,12 @@ fn tool_verb(tool: &str, running: bool) -> String {
     } else if t.contains("write") {
         if running { "Writing" } else { "Wrote" }.to_string()
     } else if t.contains("web_search") {
-        if running { "Searching web" } else { "Web search" }.to_string()
+        if running {
+            "Searching web"
+        } else {
+            "Web search"
+        }
+        .to_string()
     } else {
         tool.to_string()
     }
@@ -2070,16 +2209,21 @@ fn tool_verb(tool: &str, running: bool) -> String {
 /// verb in fg (or shimmer while running) + preview in muted + optional duration, no heavy card box.
 fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color) -> El {
     let verb = tool_verb(&step.tool, step.running);
-    let mut r = row()
-        .key(key)
-        .w_full()
-        .py(2.0)
-        .gap(8.0)
-        .center_y();
+    let mut r = row().key(key).w_full().py(2.0).gap(8.0).center_y();
     if step.running {
-        r = r.child(shimmer_text(&format!("{key}-shimmer"), &verb, LABEL_SM, muted, fg));
+        r = r.child(shimmer_text(
+            &format!("{key}-shimmer"),
+            &verb,
+            LABEL_SM,
+            muted,
+            fg,
+        ));
     } else {
-        let verb_color = if step.error { Color::srgb_u8(224, 92, 92) } else { fg };
+        let verb_color = if step.error {
+            Color::srgb_u8(224, 92, 92)
+        } else {
+            fg
+        };
         r = r.child(text(verb).font(LABEL_SM).color(verb_color));
     }
     if !step.preview.is_empty() {
@@ -2097,7 +2241,11 @@ fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color) -> El {
         r = r.child(el().grow(1.0));
     }
     if !step.running && step.duration > 0.0 {
-        r = r.child(text(format!("{:.1}s", step.duration)).font(LABEL_SM).color(muted));
+        r = r.child(
+            text(format!("{:.1}s", step.duration))
+                .font(LABEL_SM)
+                .color(muted),
+        );
     }
     r
 }
@@ -2111,6 +2259,7 @@ fn format_tokens(n: u64) -> String {
 }
 
 /// OpenCode `sidebar::action_row`: 28pt row, `px(8.0)`, `gap(8.0)`, `radius(6.0)`, icon + label.
+#[allow(clippy::too_many_arguments)]
 fn action_row(
     key: &str,
     glyph: &'static Icon,
@@ -2125,7 +2274,7 @@ fn action_row(
     let r = row()
         .key(key)
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .label(label)
         .h(28.0)
         .w_full()
@@ -2133,11 +2282,23 @@ fn action_row(
         .gap(8.0)
         .center_y()
         .radius(6.0)
-        .hover(if selected { Color::TRANSPARENT } else { hover_bg })
-        .press(if selected { Color::TRANSPARENT } else { pressed_bg })
+        .hover(if selected {
+            Color::TRANSPARENT
+        } else {
+            hover_bg
+        })
+        .press(if selected {
+            Color::TRANSPARENT
+        } else {
+            pressed_bg
+        })
         .child(icon(glyph, 15.0).color(ink))
         .child(text(label).font(LABEL).color(ink));
-    if selected { r.fill(pressed_bg) } else { r }
+    if selected {
+        r.fill(pressed_bg)
+    } else {
+        r
+    }
 }
 
 /// OpenCode `features/settings/src/rows.rs`: section title 12pt above its card.
@@ -2205,6 +2366,7 @@ fn setting_row(
 }
 
 /// Vertically centered compact input field for Settings rows; `secure` masks the value.
+#[allow(clippy::too_many_arguments)]
 fn settings_input(
     key: &str,
     edit: &TextEdit,
@@ -2316,15 +2478,34 @@ fn discover_project_icon(root: &str) -> Option<std::path::PathBuf> {
             }
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             !name.starts_with('.')
-                && !matches!(name, "node_modules" | "target" | "build" | "dist" | "vendor")
+                && !matches!(
+                    name,
+                    "node_modules" | "target" | "build" | "dist" | "vendor"
+                )
         })
         .collect();
-    const PRIORITY: &[&str] = &["mobile", "app", "web", "landing", "frontend", "client", "desktop"];
+    const PRIORITY: &[&str] = &[
+        "mobile", "app", "web", "landing", "frontend", "client", "desktop",
+    ];
     subdirs.sort_by(|a, b| {
-        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        let pa = PRIORITY.iter().position(|&k| k == na).unwrap_or(PRIORITY.len());
-        let pb = PRIORITY.iter().position(|&k| k == nb).unwrap_or(PRIORITY.len());
+        let na = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let nb = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let pa = PRIORITY
+            .iter()
+            .position(|&k| k == na)
+            .unwrap_or(PRIORITY.len());
+        let pb = PRIORITY
+            .iter()
+            .position(|&k| k == nb)
+            .unwrap_or(PRIORITY.len());
         pa.cmp(&pb).then_with(|| na.cmp(&nb))
     });
     for sub in subdirs {
@@ -2340,7 +2521,11 @@ fn load_project_pixels(root: &str) -> Option<rune::Pixels> {
     let img = image::open(&path).ok()?;
     let resized = img.resize_to_fill(64, 64, image::imageops::FilterType::Lanczos3);
     let rgba = resized.to_rgba8();
-    Some(rune::Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
+    Some(rune::Pixels::from_rgba(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+    ))
 }
 
 /// Project icon if discovered on disk, otherwise T3-style 2-letter colored monogram badge.
@@ -2357,14 +2542,16 @@ fn workspace_badge(name: &str, pixels: Option<&rune::Pixels>, dark: bool) -> El 
     let b = chars.next().unwrap_or('S').to_ascii_uppercase();
     let code = format!("{a}{b}");
     let palette: [(u8, u8, u8); 6] = [
-        (59, 130, 246),  // blue
-        (139, 92, 246),  // violet
-        (34, 197, 94),   // green
-        (245, 158, 11),  // amber
-        (239, 68, 68),   // red
-        (20, 184, 166),  // teal
+        (59, 130, 246), // blue
+        (139, 92, 246), // violet
+        (34, 197, 94),  // green
+        (245, 158, 11), // amber
+        (239, 68, 68),  // red
+        (20, 184, 166), // teal
     ];
-    let hash = name.bytes().fold(0usize, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte as usize));
+    let hash = name.bytes().fold(0usize, |acc, byte| {
+        acc.wrapping_mul(31).wrapping_add(byte as usize)
+    });
     let (r, g, b_col) = palette[hash % palette.len()];
     let accent = Color::srgb_u8(r, g, b_col);
     let bg = accent.alpha(if dark { 0.22 } else { 0.14 });
@@ -2387,6 +2574,7 @@ fn kbd_pill(label: &str, bg: Color, border: Color, muted: Color) -> El {
 }
 
 /// T3-style workspace switcher & command modal (⌘K).
+#[allow(clippy::too_many_arguments)]
 fn workspace_picker_modal(
     s: &State,
     dark: bool,
@@ -2426,10 +2614,22 @@ fn workspace_picker_modal(
             .gap(10.0)
             .center_y()
             .radius(7.0)
-            .fill(if is_highlighted { pressed_bg } else { Color::TRANSPARENT })
-            .hover(if is_highlighted { Color::TRANSPARENT } else { hover_bg })
+            .fill(if is_highlighted {
+                pressed_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if is_highlighted {
+                Color::TRANSPARENT
+            } else {
+                hover_bg
+            })
             .on_press(move |s: &mut State| s.select_workspace(Some(id.clone())))
-            .child(workspace_badge(&ws.name, s.project_icons.get(&ws.root).and_then(|o| o.as_ref()), dark))
+            .child(workspace_badge(
+                &ws.name,
+                s.project_icons.get(&ws.root).and_then(|o| o.as_ref()),
+                dark,
+            ))
             .child(
                 col()
                     .grow(1.0)
@@ -2453,15 +2653,23 @@ fn workspace_picker_modal(
     let mut no_ws_row = row()
         .key("pick-ws-none")
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .w_full()
         .px(10.0)
         .py(8.0)
         .gap(10.0)
         .center_y()
         .radius(7.0)
-        .fill(if no_ws_highlighted { pressed_bg } else { Color::TRANSPARENT })
-        .hover(if no_ws_highlighted { Color::TRANSPARENT } else { hover_bg })
+        .fill(if no_ws_highlighted {
+            pressed_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if no_ws_highlighted {
+            Color::TRANSPARENT
+        } else {
+            hover_bg
+        })
         .on_press(|s: &mut State| s.select_workspace(None))
         .child(
             el().size(20.0, 20.0)
@@ -2475,7 +2683,11 @@ fn workspace_picker_modal(
                 .grow(1.0)
                 .gap(2.0)
                 .child(text("No workspace").font(LABEL).color(fg))
-                .child(text("Chat without attaching a project directory").font(LABEL_SM).color(muted)),
+                .child(
+                    text("Chat without attaching a project directory")
+                        .font(LABEL_SM)
+                        .color(muted),
+                ),
         );
     if no_ws_current {
         no_ws_row = no_ws_row.child(icon(&ic::CHECK, 14.0).color(fg));
@@ -2485,12 +2697,16 @@ fn workspace_picker_modal(
     // Quick actions section
     list = list
         .child(el().py(4.0).child(rule(0.5, border)))
-        .child(el().px(8.0).py(4.0).child(text("Actions").font(LABEL_SM).color(muted)))
+        .child(
+            el().px(8.0)
+                .py(4.0)
+                .child(text("Actions").font(LABEL_SM).color(muted)),
+        )
         .child(
             row()
                 .key("pick-action-new")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .w_full()
                 .px(10.0)
                 .py(7.0)
@@ -2500,13 +2716,17 @@ fn workspace_picker_modal(
                 .hover(hover_bg)
                 .on_press(|s: &mut State| s.create_session())
                 .child(icon(&ic::PLUS, 14.0).color(muted))
-                .child(text("New session in current workspace").font(LABEL).color(fg)),
+                .child(
+                    text("New session in current workspace")
+                        .font(LABEL)
+                        .color(fg),
+                ),
         )
         .child(
             row()
                 .key("pick-action-mount")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .w_full()
                 .px(10.0)
                 .py(7.0)
@@ -2549,7 +2769,7 @@ fn workspace_picker_modal(
         .child(
             el().key("picker-close")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .size(24.0, 24.0)
                 .radius(5.0)
                 .center()
@@ -2590,8 +2810,8 @@ fn workspace_picker_modal(
     // OpenCode `DialogSize::Normal` (opencode-ui/src/dialog.rs):
     // width = min(win_w - 32, 480), height = min(win_h - 32, 368), top = (win_h - height) / 2.
     let [win_w, win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
-    let dlg_w = (win_w - 32.0).min(480.0).max(0.0);
-    let dlg_h = (win_h - 32.0).min(368.0).max(0.0);
+    let dlg_w = (win_w - 32.0).clamp(0.0, 480.0);
+    let dlg_h = (win_h - 32.0).clamp(0.0, 368.0);
     let dlg_x = (win_w - dlg_w) / 2.0;
     let dlg_y = ((win_h - dlg_h) / 2.0).max(0.0);
 
@@ -2617,13 +2837,14 @@ fn workspace_picker_modal(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(list.scroll(ScrollSpec { stick_bottom: false })),
+                .child(list.scroll(ScrollSpec {
+                    stick_bottom: false,
+                })),
         )
         .child(rule(0.5, border))
         .child(footer);
 
-    el()
-        .key("workspace-picker-overlay")
+    el().key("workspace-picker-overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -2640,6 +2861,7 @@ fn workspace_picker_modal(
 
 /// "New workspace from path" dialog: the hub registers whatever directory is typed here and
 /// this machine serves it through a mount loop, so the folder becomes a regular workspace.
+#[allow(clippy::too_many_arguments)]
 fn new_workspace_modal(
     s: &State,
     dark: bool,
@@ -2652,13 +2874,13 @@ fn new_workspace_modal(
     pressed_bg: Color,
 ) -> El {
     let [win_w, win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
-    let dlg_w = (win_w - 32.0).min(440.0).max(0.0);
+    let dlg_w = (win_w - 32.0).clamp(0.0, 440.0);
     let dlg_x = (win_w - dlg_w) / 2.0;
 
     let cancel = el()
         .key("new-ws-cancel")
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .h(30.0)
         .px(12.0)
         .center()
@@ -2674,7 +2896,7 @@ fn new_workspace_modal(
     let create = el()
         .key("new-ws-create")
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .h(30.0)
         .px(14.0)
         .center()
@@ -2755,8 +2977,7 @@ fn new_workspace_modal(
         .child(body);
     let dlg_y = ((win_h * 0.28).max(0.0)).min((win_h - 200.0).max(0.0));
 
-    el()
-        .key("new-workspace-overlay")
+    el().key("new-workspace-overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -2807,7 +3028,7 @@ fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
     };
     el().key("submit")
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .size(28.0, 28.0)
         .radius(6.0)
         .center()
@@ -2815,7 +3036,6 @@ fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
         .box_shadow(shadow)
         .child(icon(&ic::ARROW_UP, 15.0).color(ink))
 }
-
 
 /// Expand a leading `~` the way a shell would; everything else is taken as given.
 fn expand_home(raw: &str) -> PathBuf {
@@ -2840,7 +3060,11 @@ fn chat_split(
     side_open: bool,
     stored_chat_w: f32,
 ) -> (f32, f32) {
-    let sidebar_used = if sidebar_open && !narrow { SIDEBAR_W } else { 0.0 };
+    let sidebar_used = if sidebar_open && !narrow {
+        SIDEBAR_W
+    } else {
+        0.0
+    };
     let avail = (win_w - sidebar_used - 8.0 - 8.0 - 8.0).max(0.0);
     let resized = stored_chat_w > 0.0;
     let chat_floor = if resized { CHAT_MIN_W } else { CHAT_FIT_W };
@@ -2851,11 +3075,18 @@ fn chat_split(
     } else {
         let min_total = chat_floor + SIDE_MIN_W;
         if avail < min_total {
-            (avail * (chat_floor / min_total), avail * (SIDE_MIN_W / min_total))
+            (
+                avail * (chat_floor / min_total),
+                avail * (SIDE_MIN_W / min_total),
+            )
         } else {
             let pane = if resized { SIDE_MIN_W } else { SIDE_FIT_W };
             let max_chat = chat_floor.max(avail - pane);
-            let base = if resized { stored_chat_w } else { CHAT_DEFAULT_W };
+            let base = if resized {
+                stored_chat_w
+            } else {
+                CHAT_DEFAULT_W
+            };
             let cw = base.max(chat_floor.min(max_chat)).min(max_chat);
             (cw, avail - cw)
         }
@@ -2880,7 +3111,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sidebar_btn = el()
         .key("toggle-sidebar")
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
@@ -2892,7 +3123,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let search_btn = el()
         .key("titlebar-search")
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
@@ -2904,7 +3135,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let new_btn = el()
         .key("titlebar-new")
         .role("button")
-            .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer)
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
@@ -2953,10 +3184,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
             })
             .child(workspace_badge(ws_label, ws_px, dark))
-            .child(text(short_title).font(LABEL_SM).color(if is_active { fg } else { muted }));
+            .child(
+                text(short_title)
+                    .font(LABEL_SM)
+                    .color(if is_active { fg } else { muted }),
+            );
         if is_multi {
             let accent = Color::srgb_u8(99, 102, 241);
-            tab_el = tab_el.fill(accent.alpha(0.20)).border(1.0, accent.alpha(0.65));
+            tab_el = tab_el
+                .fill(accent.alpha(0.20))
+                .border(1.0, accent.alpha(0.65));
         } else if is_active {
             tab_el = tab_el.fill(surface_raised).border(1.0, border);
         }
@@ -2968,7 +3205,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("titlebar")
         .height(TITLEBAR_H)
         .top_padding(if cfg!(target_os = "macos") { 4.0 } else { 0.0 })
-        .leading_padding(if cfg!(target_os = "macos") { 10.0 } else { 12.0 })
+        .leading_padding(if cfg!(target_os = "macos") {
+            10.0
+        } else {
+            12.0
+        })
         .fill(bg_deep)
         .leading(sidebar_btn)
         .leading(search_btn)
@@ -2976,19 +3217,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // every pill and the `+` stay visible instead of being clipped inside `leading`.
         .tabs(tab_strip)
         .trailing(
-            el()
-                .key("toggle-side-panel")
+            el().key("toggle-side-panel")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .size(26.0, 26.0)
                 .radius(6.0)
                 .center()
                 .hover(hover_bg)
                 .press(pressed_bg)
                 .on_press(|s: &mut State| {
-                    s.side_panel = if s.side_panel.is_some() { None } else { Some(SidePanel::Launcher) };
+                    s.side_panel = if s.side_panel.is_some() {
+                        None
+                    } else {
+                        Some(SidePanel::Launcher)
+                    };
                 })
-                .child(icon(&ic::LAYOUT_RIGHT, 16.0).color(if s.side_panel.is_some() { fg } else { muted })),
+                .child(
+                    icon(&ic::LAYOUT_RIGHT, 16.0).color(if s.side_panel.is_some() {
+                        fg
+                    } else {
+                        muted
+                    }),
+                ),
         )
         .build(k);
 
@@ -3020,7 +3270,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         ws_list = ws_list.child(item);
     }
     if s.workspaces.is_empty() {
-        ws_list = ws_list.child(el().px(8.0).py(4.0).child(text("No workspaces").font(LABEL_SM).color(muted)));
+        ws_list = ws_list.child(
+            el().px(8.0)
+                .py(4.0)
+                .child(text("No workspaces").font(LABEL_SM).color(muted)),
+        );
     }
 
     let mut sess_list = col().key("sess-list").gap(2.0).w_full();
@@ -3045,7 +3299,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 el().key("bulk-close")
                     .role("button")
-            .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .px(6.0)
                     .py(2.0)
                     .radius(4.0)
@@ -3056,7 +3310,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 el().key("bulk-clear")
                     .role("button")
-            .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .px(4.0)
                     .py(2.0)
                     .radius(4.0)
@@ -3108,7 +3362,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             } else {
                 Color::TRANSPARENT
             })
-            .hover(if is_multi { Color::TRANSPARENT } else { hover_bg })
+            .hover(if is_multi {
+                Color::TRANSPARENT
+            } else {
+                hover_bg
+            })
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let m = tx.mods();
                 s.click_session(idx, m.shift, m.cmd || m.ctrl);
@@ -3166,7 +3424,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     el().key("refresh-ws")
                         .role("button")
-            .cursor(Cursor::Pointer)
+                        .cursor(Cursor::Pointer)
                         .size(22.0, 22.0)
                         .radius(5.0)
                         .center()
@@ -3176,10 +3434,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         )
         .child(ws_list)
-        .child(el().px(8.0).child(text("Sessions").font(LABEL_SM).color(muted)))
+        .child(
+            el().px(8.0)
+                .child(text("Sessions").font(LABEL_SM).color(muted)),
+        )
         .child(
             sess_list
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0),
@@ -3196,14 +3459,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 pressed_bg,
             )
             .on_press(|s: &mut State| {
-                s.tab = if s.tab == Tab::Settings { Tab::Chat } else { Tab::Settings };
+                s.tab = if s.tab == Tab::Settings {
+                    Tab::Chat
+                } else {
+                    Tab::Settings
+                };
             }),
         );
 
     // Main panel (rounded inset card over bg_deep, matching OpenCode Desktop's panel frame)
     let main_content = match s.tab {
         Tab::Chat => {
-            let mut msg_list = col().key("messages").w_full().max_w(DOCK_MAX_W).gap(16.0).py(20.0);
+            let mut msg_list = col()
+                .key("messages")
+                .w_full()
+                .max_w(DOCK_MAX_W)
+                .gap(16.0)
+                .py(20.0);
             let sess = s.current_session();
             let last_idx = sess.messages.len().saturating_sub(1);
             for (i, m) in sess.messages.iter().enumerate() {
@@ -3256,7 +3528,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         let header = row()
                             .key(format!("{group_key}-hdr"))
                             .role("button")
-            .cursor(Cursor::Pointer)
+                            .cursor(Cursor::Pointer)
                             .gap(6.0)
                             .py(2.0)
                             .center_y()
@@ -3271,7 +3543,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         if !collapsed {
                             let mut inner = col().w_full().gap(4.0).pl(12.0);
                             if !m.reasoning.is_empty() {
-                                let summary: String = m.reasoning.replace('\n', " ").chars().take(110).collect();
+                                let summary: String =
+                                    m.reasoning.replace('\n', " ").chars().take(110).collect();
                                 inner = inner.child(
                                     row()
                                         .key(format!("reason-{}-{}", sess.key, m.id))
@@ -3279,7 +3552,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         .gap(6.0)
                                         .center_y()
                                         .child(text("Thought").font(LABEL_SM).color(muted))
-                                        .child(text(summary).font(LABEL_SM).color(muted.alpha(0.75)).grow(1.0).shrink().min_w(0.0)),
+                                        .child(
+                                            text(summary)
+                                                .font(LABEL_SM)
+                                                .color(muted.alpha(0.75))
+                                                .grow(1.0)
+                                                .shrink()
+                                                .min_w(0.0),
+                                        ),
                                 );
                             }
                             for (ti, step) in m.tools.iter().enumerate() {
@@ -3321,7 +3601,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .py(6.0)
                             .radius(6.0)
                             .fill(surface_raised)
-                            .child(shimmer_text(&format!("{key}-sh"), "Chargement de la pièce jointe", LABEL_SM, muted, fg));
+                            .child(shimmer_text(
+                                &format!("{key}-sh"),
+                                "Chargement de la pièce jointe",
+                                LABEL_SM,
+                                muted,
+                                fg,
+                            ));
                         match s.media_states.get(path) {
                             Some(MediaState::Image(px)) => {
                                 // `pixels_fit` needs an explicit box (the badge passes 20x20);
@@ -3332,10 +3618,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 let h = (ih as f32 * scale).max(1.0);
                                 let open_path = path.clone();
                                 block = block.child(
-                                    el()
-                                        .key(key)
+                                    el().key(key)
                                         .role("button")
-            .cursor(Cursor::Pointer)
+                                        .cursor(Cursor::Pointer)
                                         .focusable(true)
                                         .cursor(Cursor::Pointer)
                                         .size(w, h)
@@ -3431,7 +3716,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let hero_ws_btn = col()
                     .key("hero-ws-picker")
                     .role("button")
-            .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .shrink()
                     .min_w(0.0)
                     .px(6.0)
@@ -3445,9 +3730,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .center_y()
                             .shrink()
                             .min_w(0.0)
-                            .child(
-                                text(active_ws_name).font(HERO).color(fg).truncate(),
-                            )
+                            .child(text(active_ws_name).font(HERO).color(fg).truncate())
                             .child(icon(&ic::CHEVRON_DOWN, 15.0).color(muted)),
                     )
                     .child(rule(1.5, fg.alpha(0.45)));
@@ -3539,7 +3822,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let mut composer_ws_btn = row()
                 .key("composer-ws-picker")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .h(26.0)
                 .px(8.0)
                 .gap(6.0)
@@ -3558,13 +3841,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 composer_ws_btn = composer_ws_btn.child(icon(&ic::FOLDER, 13.0).color(muted));
             }
             composer_ws_btn = composer_ws_btn
-                .child(text(format!("{active_ws_name}{queue_badge}")).font(LABEL_SM).color(muted))
+                .child(
+                    text(format!("{active_ws_name}{queue_badge}"))
+                        .font(LABEL_SM)
+                        .color(muted),
+                )
                 .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
 
             let action_btn = if s.streaming && !can_send {
                 el().key("stop-btn")
                     .role("button")
-            .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .label("Stop")
                     .size(28.0, 28.0)
                     .radius(6.0)
@@ -3574,8 +3861,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .on_press(|s: &mut State| s.stop_streaming())
                     .child(icon(&ic::STOP, 13.0).color(bg))
             } else {
-                submit_button(can_send, dark, fg, bg)
-                    .on_press(|s: &mut State| s.send_prompt())
+                submit_button(can_send, dark, fg, bg).on_press(|s: &mut State| s.send_prompt())
             };
 
             let composer_toolbar = row()
@@ -3597,11 +3883,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(prompt_field)
                 .child(composer_toolbar);
 
-            let timeline = col()
-                .w_full()
-                .items_center()
-                .px(20.0)
-                .child(msg_list);
+            let timeline = col().w_full().items_center().px(20.0).child(msg_list);
 
             col()
                 .w_full()
@@ -3627,7 +3909,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         Tab::Settings => {
             // Measured from the panel (not the window): the settings screen lives inside it.
-            let panel_w = rune::memo::layout_size("panel-frame").map(|v| v[0]).unwrap_or(1000.0);
+            let panel_w = rune::memo::layout_size("panel-frame")
+                .map(|v| v[0])
+                .unwrap_or(1000.0);
             let compact = panel_w < 800.0;
             // OpenCode `rows_wrap()`: the rows wrap their controls under their words at 520 or less.
             let wrap_rows = panel_w < 520.0;
@@ -3635,18 +3919,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let active = s.dark_override == target;
                 el().key(key)
                     .role("button")
-            .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .h(26.0)
                     .px(10.0)
                     .center()
                     .radius(5.0)
-                    .fill(if active { pressed_bg } else { Color::TRANSPARENT })
+                    .fill(if active {
+                        pressed_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
                     .hover(if active { Color::TRANSPARENT } else { hover_bg })
                     .on_press(move |s: &mut State| {
                         s.dark_override = target;
                         s.persist();
                     })
-                    .child(text(label).font(LABEL_SM).color(if active { fg } else { muted }))
+                    .child(
+                        text(label)
+                            .font(LABEL_SM)
+                            .color(if active { fg } else { muted }),
+                    )
             };
             let theme_control = row()
                 .gap(2.0)
@@ -3662,7 +3954,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let save_btn = el()
                 .key("save-settings")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .h(30.0)
                 .px(12.0)
                 .center()
@@ -3675,7 +3967,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let mount_btn = el()
                 .key("mount-now")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .h(30.0)
                 .px(12.0)
                 .center()
@@ -3743,7 +4035,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
             let mount_desc = match &s.mounted_id {
                 Some(id) => format!("Active mount: {id}"),
-                None => "Expose a local directory so Hermes can read, edit and run commands".to_string(),
+                None => {
+                    "Expose a local directory so Hermes can read, edit and run commands".to_string()
+                }
             };
             let ws_card = settings_card(
                 "settings-ws",
@@ -3801,13 +4095,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // 24 pt gutters (256 pt rail, 728 pt page column); under 800 pt the rail collapses
             // into a bar with Back and the current page's menu.
 
-
             let nav_item = |key: &str, glyph: &'static Icon, label: &str, target: SettingsPage| {
                 let on = s.settings_page == target;
                 row()
                     .key(key)
                     .role("tab")
-                        .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .h(28.0)
                     .px(6.0)
                     .gap(8.0)
@@ -3822,7 +4115,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let back = row()
                 .key("settings-back")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .h(28.0)
                 .px(6.0)
                 .gap(8.0)
@@ -3835,9 +4128,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(text("Retour à l'application").font(LABEL).color(muted));
 
             let (section_title, page_section) = match s.settings_page {
-                SettingsPage::Appearance => ("Apparence", settings_section("Apparence", fg, appearance_card)),
-                SettingsPage::Connection => ("Connexion", settings_section("Connexion", fg, conn_card)),
-                SettingsPage::Workspace => ("Espace de travail", settings_section("Espace de travail", fg, ws_card)),
+                SettingsPage::Appearance => (
+                    "Apparence",
+                    settings_section("Apparence", fg, appearance_card),
+                ),
+                SettingsPage::Connection => {
+                    ("Connexion", settings_section("Connexion", fg, conn_card))
+                }
+                SettingsPage::Workspace => (
+                    "Espace de travail",
+                    settings_section("Espace de travail", fg, ws_card),
+                ),
             };
 
             // `pages/mod.rs`: header band, then the body 32 pt under it, 80 pt of room at the end.
@@ -3863,13 +4164,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .wrap(),
                         ),
                 )
-                .child(col().key("settings-tab-body").w_full().gap(32.0).pb(80.0).child(page_section));
+                .child(
+                    col()
+                        .key("settings-tab-body")
+                        .w_full()
+                        .gap(32.0)
+                        .pb(80.0)
+                        .child(page_section),
+                );
 
             let screen = if compact {
                 let menu = row()
                     .key("settings-mobile-menu")
                     .role("button")
-            .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .h(28.0)
                     .px(11.0)
                     .gap(6.0)
@@ -3909,7 +4217,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .min_h(0.0)
                             .px(12.0)
                             .child(page_column)
-                            .scroll(ScrollSpec { stick_bottom: false }),
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            }),
                     )
             } else {
                 // `settings.css`: rail 240..256 interpolating over 800..1008, page column 28 pt
@@ -3929,18 +4239,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .w_full()
                             .gap(16.0)
                             .child(back)
-                            .child(
-                                col()
-                                    .key("settings-nav-group-0")
-                                    .w_full()
-                                    .gap(4.0)
-                                    .child(nav_item(
-                                        "settings-nav-appearance",
-                                        &ic::APPEARANCE,
-                                        "Apparence",
-                                        SettingsPage::Appearance,
-                                    )),
-                            )
+                            .child(col().key("settings-nav-group-0").w_full().gap(4.0).child(
+                                nav_item(
+                                    "settings-nav-appearance",
+                                    &ic::APPEARANCE,
+                                    "Apparence",
+                                    SettingsPage::Appearance,
+                                ),
+                            ))
                             .child(
                                 col()
                                     .key("settings-nav-group-1")
@@ -3982,11 +4288,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .shrink()
                 .min_h(0.0)
                 .child(screen)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
         }
     };
 
-    let mut panel_frame = el()
+    let panel_frame = el()
         .key("panel-frame")
         .grow(1.0)
         .shrink()
@@ -4020,12 +4328,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // launcher cards with 18 pt keycap chords (`view/strip.rs`, `menus.rs`, `keycap.rs`).
         let keycap = |label: &str| -> El {
             let single = label.chars().count() <= 1;
-            let mut cap = row()
-                .h(18.0)
-                .center()
-                .radius(4.0)
-                .fill(fg.alpha(if dark { 0.082 } else { 0.062 }));
-            cap = if single { cap.w(18.0) } else { cap.min_w(18.0).px(5.0) };
+            let mut cap =
+                row()
+                    .h(18.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(fg.alpha(if dark { 0.082 } else { 0.062 }));
+            cap = if single {
+                cap.w(18.0)
+            } else {
+                cap.min_w(18.0).px(5.0)
+            };
             cap.child(text(label.to_uppercase()).font(KEYCAP).color(muted))
         };
         let chord = |caps: [&str; 3]| -> El {
@@ -4044,13 +4357,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             SidePanel::Terminal => Some((&ic::CONSOLE, "Terminal".to_string())),
         };
 
-        let mut strip = row().key("panel-tab-strip").gap(8.0).center_y().grow(1.0).min_w(0.0);
+        let mut strip = row()
+            .key("panel-tab-strip")
+            .gap(8.0)
+            .center_y()
+            .grow(1.0)
+            .min_w(0.0);
         if let Some((glyph, title)) = panel_tab {
             strip = strip.child(
                 row()
                     .key("panel-tab")
                     .role("tab")
-                        .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .h(28.0)
                     .px(8.0)
                     .gap(6.0)
@@ -4058,17 +4376,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .radius(6.0)
                     .fill(surface_raised)
                     .child(icon(glyph, 14.0).color(muted))
-                    .child(
-                        text(title)
-                            .font(LABEL)
-                            .color(fg)
-                            .truncate()
-                            .max_w(180.0),
-                    )
+                    .child(text(title).font(LABEL).color(fg).truncate().max_w(180.0))
                     .child(
                         el().key("panel-tab-close")
                             .role("button")
-            .cursor(Cursor::Pointer)
+                            .cursor(Cursor::Pointer)
                             .size(20.0, 20.0)
                             .radius(4.0)
                             .center()
@@ -4085,7 +4397,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         strip = strip.child(
             el().key("panel-add")
                 .role("button")
-            .cursor(Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .size(28.0, 28.0)
                 .radius(6.0)
                 .center()
@@ -4104,11 +4416,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
         let content: El = match &panel {
             SidePanel::Launcher => {
-                let card = |key: &'static str, glyph: &'static Icon, title: &'static str, caps: [&str; 3], target: SidePanel| {
+                let card = |key: &'static str,
+                            glyph: &'static Icon,
+                            title: &'static str,
+                            caps: [&str; 3],
+                            target: SidePanel| {
                     row()
                         .key(key)
                         .role("button")
-            .cursor(Cursor::Pointer)
+                        .cursor(Cursor::Pointer)
                         .w_full()
                         .h(41.0)
                         .px(14.0)
@@ -4140,9 +4456,27 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .pt(48.0)
                     .pb(40.0)
                     .gap(12.0)
-                    .child(card("launch-review", &ic::REVIEW, "Review", ["⌃", "⌘", "R"], SidePanel::Review))
-                    .child(card("launch-files", &ic::CODE_LINES, "Open file", ["⌃", "⌘", "P"], SidePanel::Files))
-                    .child(card("launch-terminal", &ic::CONSOLE, "Terminal", ["⌃", "⌥", "T"], SidePanel::Terminal));
+                    .child(card(
+                        "launch-review",
+                        &ic::REVIEW,
+                        "Review",
+                        ["⌃", "⌘", "R"],
+                        SidePanel::Review,
+                    ))
+                    .child(card(
+                        "launch-files",
+                        &ic::CODE_LINES,
+                        "Open file",
+                        ["⌃", "⌘", "P"],
+                        SidePanel::Files,
+                    ))
+                    .child(card(
+                        "launch-terminal",
+                        &ic::CONSOLE,
+                        "Terminal",
+                        ["⌃", "⌥", "T"],
+                        SidePanel::Terminal,
+                    ));
                 col()
                     .key("side-new-tab-view")
                     .w_full()
@@ -4155,7 +4489,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .grow(1.0)
                             .min_h(0.0)
                             .px(24.0)
-                            .scroll(ScrollSpec { stick_bottom: false })
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
                             .child(row().w_full().center().child(list)),
                     )
             }
@@ -4174,7 +4510,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 } else {
                     format!("```sh\n{}\n```", s.term_output.trim_end())
                 };
-                let md = Markdown::new(out_md).key("panel-term-md").selectable(true).build(k);
+                let md = Markdown::new(out_md)
+                    .key("panel-term-md")
+                    .selectable(true)
+                    .build(k);
                 let term_view = match s.term_screen.as_ref() {
                     Some(snap) => col()
                         .key("panel-term-grid")
@@ -4241,7 +4580,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .child(
                                 el().key("panel-term-paste-ok")
                                     .role("button")
-            .cursor(Cursor::Pointer)
+                                    .cursor(Cursor::Pointer)
                                     .h(24.0)
                                     .px(8.0)
                                     .radius(6.0)
@@ -4253,7 +4592,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .child(
                                 el().key("panel-term-paste-cancel")
                                     .role("button")
-            .cursor(Cursor::Pointer)
+                                    .cursor(Cursor::Pointer)
                                     .h(24.0)
                                     .px(8.0)
                                     .radius(6.0)
@@ -4267,14 +4606,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 term_col
             }
             SidePanel::Files => {
-                let mut list = col().key("panel-files").w_full().gap(1.0).px(8.0).pt(4.0).pb(8.0);
+                let mut list = col()
+                    .key("panel-files")
+                    .w_full()
+                    .gap(1.0)
+                    .px(8.0)
+                    .pt(4.0)
+                    .pb(8.0);
                 for f in &s.panel_files {
                     let fp = f.clone();
                     list = list.child(
                         row()
                             .key(format!("pf-{f}"))
                             .role("button")
-            .cursor(Cursor::Pointer)
+                            .cursor(Cursor::Pointer)
                             .w_full()
                             .h(26.0)
                             .px(8.0)
@@ -4282,33 +4627,49 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .center_y()
                             .radius(6.0)
                             .hover(hover_bg)
-                            .on_press(move |s: &mut State| s.open_panel(SidePanel::File(fp.clone())))
+                            .on_press(move |s: &mut State| {
+                                s.open_panel(SidePanel::File(fp.clone()))
+                            })
                             .child(icon(&ic::CODE_LINES, 14.0).color(muted))
-                            .child(text(f.clone()).font(LABEL_SM).color(fg).truncate().grow(1.0).shrink().min_w(0.0)),
+                            .child(
+                                text(f.clone())
+                                    .font(LABEL_SM)
+                                    .color(fg)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
                     );
                 }
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }))
+                col().w_full().grow(1.0).min_h(0.0).child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(list)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        }),
+                )
             }
             SidePanel::Review | SidePanel::File(_) => {
-                let md = Markdown::new(s.panel_body.clone()).key("panel-md").selectable(true).build(k);
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(
-                        col()
-                            .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .px(12.0)
-                            .pb(12.0)
-                            .child(md)
-                            .scroll(ScrollSpec { stick_bottom: false }),
-                    )
+                let md = Markdown::new(s.panel_body.clone())
+                    .key("panel-md")
+                    .selectable(true)
+                    .build(k);
+                col().w_full().grow(1.0).min_h(0.0).child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .px(12.0)
+                        .pb(12.0)
+                        .child(md)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        }),
+                )
             }
         };
 
@@ -4370,18 +4731,47 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // The tab strip's `+` add menu (opencode-ui popover: 220 wide, option rows with keycaps).
         if !narrow && s.panel_menu_open {
             if let Some([ax, ay, _aw, ah]) = rune::memo::window_layout("panel-add") {
-                let opts: [(&'static str, &'static Icon, &'static str, [&str; 3], SidePanel); 3] = [
-                    ("add-review", &ic::REVIEW, "Review", ["⌃", "⌘", "R"], SidePanel::Review),
-                    ("add-files", &ic::CODE_LINES, "Open file", ["⌃", "⌘", "P"], SidePanel::Files),
-                    ("add-terminal", &ic::CONSOLE, "Terminal", ["⌃", "⌥", "T"], SidePanel::Terminal),
+                let opts: [(
+                    &'static str,
+                    &'static Icon,
+                    &'static str,
+                    [&str; 3],
+                    SidePanel,
+                ); 3] = [
+                    (
+                        "add-review",
+                        &ic::REVIEW,
+                        "Review",
+                        ["⌃", "⌘", "R"],
+                        SidePanel::Review,
+                    ),
+                    (
+                        "add-files",
+                        &ic::CODE_LINES,
+                        "Open file",
+                        ["⌃", "⌘", "P"],
+                        SidePanel::Files,
+                    ),
+                    (
+                        "add-terminal",
+                        &ic::CONSOLE,
+                        "Terminal",
+                        ["⌃", "⌥", "T"],
+                        SidePanel::Terminal,
+                    ),
                 ];
-                let mut rows = col().key("panel-add-rows").w_full().px(4.0).py(4.0).gap(1.0);
+                let mut rows = col()
+                    .key("panel-add-rows")
+                    .w_full()
+                    .px(4.0)
+                    .py(4.0)
+                    .gap(1.0);
                 for (key, glyph, title, caps, target) in opts {
                     rows = rows.child(
                         row()
                             .key(key)
                             .role("menuitem")
-                        .cursor(Cursor::Pointer)
+                            .cursor(Cursor::Pointer)
                             .w_full()
                             .h(32.0)
                             .px(10.0)
@@ -4422,7 +4812,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .on_press(|s: &mut State| s.panel_menu_open = false)
-                        .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.panel_menu_open = false),
+                        .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| {
+                            s.panel_menu_open = false
+                        }),
                 );
                 body = body.child(menu.absolute(mx, ay + ah + 4.0));
             }
@@ -4439,46 +4831,74 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Some(SidePanel::Launcher) => "Plus…",
             Some(_) => "Plus…",
         };
-        let ntab = |key: &'static str, label: &'static str, selected: bool, on: &'static str| -> El {
-            let mut t = row()
-                .key(key)
-                .role("tab")
-                        .cursor(Cursor::Pointer)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h_full()
-                .pb(7.0)
-                .center()
-                .hover_group()
-                .border_sides([0.0, 0.0, 1.0, 0.0], if selected { faint } else { Color::TRANSPARENT })
-                .child(text(label).font(NARROW_TAB).color(if selected { fg } else { muted }));
-            t = match on {
-                "session" => t.on_press(|s: &mut State| {
-                    s.side_panel = None;
-                    s.close_term_session();
-                    s.narrow_more_open = false;
-                }),
-                "changes" => t.on_press(|s: &mut State| {
-                    s.narrow_more_open = false;
-                    s.close_term_session();
-                    s.open_panel(SidePanel::Review);
-                }),
-                _ => t.on_press(|s: &mut State| s.narrow_more_open = !s.narrow_more_open),
+        let ntab =
+            |key: &'static str, label: &'static str, selected: bool, on: &'static str| -> El {
+                let mut t = row()
+                    .key(key)
+                    .role("tab")
+                    .cursor(Cursor::Pointer)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .h_full()
+                    .pb(7.0)
+                    .center()
+                    .hover_group()
+                    .border_sides(
+                        [0.0, 0.0, 1.0, 0.0],
+                        if selected { faint } else { Color::TRANSPARENT },
+                    )
+                    .child(
+                        text(label)
+                            .font(NARROW_TAB)
+                            .color(if selected { fg } else { muted }),
+                    );
+                t = match on {
+                    "session" => t.on_press(|s: &mut State| {
+                        s.side_panel = None;
+                        s.close_term_session();
+                        s.narrow_more_open = false;
+                    }),
+                    "changes" => t.on_press(|s: &mut State| {
+                        s.narrow_more_open = false;
+                        s.close_term_session();
+                        s.open_panel(SidePanel::Review);
+                    }),
+                    _ => t.on_press(|s: &mut State| s.narrow_more_open = !s.narrow_more_open),
+                };
+                t
             };
-            t
-        };
         let bar = row()
             .key("narrow-view-tabs")
             .role("tablist")
             .w_full()
             .h(36.0)
             .min_h(36.0)
-            .child(ntab("narrow-tab-session", "Session", active_tab == "Session", "session"))
-            .child(ntab("narrow-tab-changes", "Modification", active_tab == "Modification", "changes"))
-            .child(ntab("narrow-tab-more", "Plus…", active_tab == "Plus…" || s.narrow_more_open, "more"));
+            .child(ntab(
+                "narrow-tab-session",
+                "Session",
+                active_tab == "Session",
+                "session",
+            ))
+            .child(ntab(
+                "narrow-tab-changes",
+                "Modification",
+                active_tab == "Modification",
+                "changes",
+            ))
+            .child(ntab(
+                "narrow-tab-more",
+                "Plus…",
+                active_tab == "Plus…" || s.narrow_more_open,
+                "more",
+            ));
 
-        let mut ncol = col().key("narrow-col").w_full().h_full().min_h(0.0).gap(6.0);
+        let mut ncol = col()
+            .key("narrow-col")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .gap(6.0);
         ncol = ncol.child(bar);
         ncol = ncol.child(match narrow_side {
             Some(region) => region.w_full().grow(1.0).min_h(0.0),
@@ -4487,11 +4907,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         body = body.child(ncol);
 
         if s.narrow_more_open {
-            let wrow = |key: &'static str, glyph: &'static Icon, label: &'static str, hint: &'static str| -> El {
+            let wrow = |key: &'static str,
+                        glyph: &'static Icon,
+                        label: &'static str,
+                        hint: &'static str|
+             -> El {
                 row()
                     .key(key)
                     .role("menuitem")
-                        .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .w_full()
                     .h(44.0)
                     .px(12.0)
@@ -4517,33 +4941,53 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     color: Color::BLACK.alpha(if dark { 0.5 } else { 0.2 }),
                     ..Shadow::default()
                 })
-                .child(wrow("nm-terminal", &ic::CONSOLE, "Terminal", "⌃⌥T").on_press(|s: &mut State| {
-                    s.narrow_more_open = false;
-                    s.open_panel(SidePanel::Terminal);
-                }))
-                .child(wrow("nm-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(|s: &mut State| {
-                    s.narrow_more_open = false;
-                    s.open_panel(SidePanel::Files);
-                }))
-                .child(wrow("nm-review", &ic::REVIEW, "Review", "⌃⌘R").on_press(|s: &mut State| {
-                    s.narrow_more_open = false;
-                    s.open_panel(SidePanel::Review);
-                }))
-                .child(wrow("nm-workspaces", &ic::FOLDER, "Switch workspace", "⌘K").on_press(|s: &mut State| {
-                    s.narrow_more_open = false;
-                    s.open_picker();
-                }))
-                .child(wrow("nm-settings", &ic::SETTINGS_GEAR, "Settings", "").on_press(|s: &mut State| {
-                    s.narrow_more_open = false;
-                    s.tab = Tab::Settings;
-                }));
+                .child(
+                    wrow("nm-terminal", &ic::CONSOLE, "Terminal", "⌃⌥T").on_press(
+                        |s: &mut State| {
+                            s.narrow_more_open = false;
+                            s.open_panel(SidePanel::Terminal);
+                        },
+                    ),
+                )
+                .child(
+                    wrow("nm-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(
+                        |s: &mut State| {
+                            s.narrow_more_open = false;
+                            s.open_panel(SidePanel::Files);
+                        },
+                    ),
+                )
+                .child(
+                    wrow("nm-review", &ic::REVIEW, "Review", "⌃⌘R").on_press(|s: &mut State| {
+                        s.narrow_more_open = false;
+                        s.open_panel(SidePanel::Review);
+                    }),
+                )
+                .child(
+                    wrow("nm-workspaces", &ic::FOLDER, "Switch workspace", "⌘K").on_press(
+                        |s: &mut State| {
+                            s.narrow_more_open = false;
+                            s.open_picker();
+                        },
+                    ),
+                )
+                .child(
+                    wrow("nm-settings", &ic::SETTINGS_GEAR, "Settings", "").on_press(
+                        |s: &mut State| {
+                            s.narrow_more_open = false;
+                            s.tab = Tab::Settings;
+                        },
+                    ),
+                );
             body = body.child(
                 el().key("narrow-more-scrim")
                     .absolute(0.0, 0.0)
                     .w_full()
                     .h_full()
                     .on_press(|s: &mut State| s.narrow_more_open = false)
-                    .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.narrow_more_open = false),
+                    .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| {
+                        s.narrow_more_open = false
+                    }),
             );
             body = body.child(sheet.absolute(12.0, 46.0));
         }
@@ -4584,23 +5028,31 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         ));
     }
     if let Some((mx, my, target)) = s.context_menu.clone() {
-        let ctx_row = |key: &'static str, glyph: &'static Icon, label: &'static str, hint: &'static str| {
-            row()
-                .key(key)
-                .role("button")
-            .cursor(Cursor::Pointer)
-                .w_full()
-                .h(28.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(hover_bg)
-                .press(pressed_bg)
-                .child(icon(glyph, 14.0).color(muted))
-                .child(text(label).font(LABEL_SM).color(fg).grow(1.0).shrink().min_w(0.0))
-                .child(text(hint).font(BADGE).color(muted))
-        };
+        let ctx_row =
+            |key: &'static str, glyph: &'static Icon, label: &'static str, hint: &'static str| {
+                row()
+                    .key(key)
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .child(icon(glyph, 14.0).color(muted))
+                    .child(
+                        text(label)
+                            .font(LABEL_SM)
+                            .color(fg)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(text(hint).font(BADGE).color(muted))
+            };
         let mut menu = col()
             .key("context-menu-card")
             .w(210.0)
@@ -4614,38 +5066,56 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         match target {
             ContextMenuTarget::SessionTab(idx) => {
                 if s.selected_sessions.len() > 1 {
-                    menu = menu.child(
-                        row()
-                            .key("cm-sel-caption")
-                            .w_full()
-                            .h(24.0)
-                            .px(10.0)
-                            .center_y()
-                            .child(
-                                text(format!("{} sessions selected", s.selected_sessions.len()))
+                    menu = menu
+                        .child(
+                            row()
+                                .key("cm-sel-caption")
+                                .w_full()
+                                .h(24.0)
+                                .px(10.0)
+                                .center_y()
+                                .child(
+                                    text(format!(
+                                        "{} sessions selected",
+                                        s.selected_sessions.len()
+                                    ))
                                     .font(BADGE)
                                     .color(muted),
-                            ),
-                    )
-                    .child(rule(1.0, border));
+                                ),
+                        )
+                        .child(rule(1.0, border));
                 }
                 menu = menu
-                    .child(ctx_row("cm-new", &ic::PLUS, "New session", "").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.create_session();
-                    }))
-                    .child(ctx_row("cm-review", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.open_panel(SidePanel::Review);
-                    }))
-                    .child(ctx_row("cm-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.open_panel(SidePanel::Terminal);
-                    }))
-                    .child(ctx_row("cm-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.open_panel(SidePanel::Files);
-                    }));
+                    .child(ctx_row("cm-new", &ic::PLUS, "New session", "").on_press(
+                        |s: &mut State| {
+                            s.context_menu = None;
+                            s.create_session();
+                        },
+                    ))
+                    .child(
+                        ctx_row("cm-review", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(
+                            |s: &mut State| {
+                                s.context_menu = None;
+                                s.open_panel(SidePanel::Review);
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(
+                            |s: &mut State| {
+                                s.context_menu = None;
+                                s.open_panel(SidePanel::Terminal);
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(
+                            |s: &mut State| {
+                                s.context_menu = None;
+                                s.open_panel(SidePanel::Files);
+                            },
+                        ),
+                    );
                 if s.selected_sessions.len() > 1 {
                     let count = s.selected_sessions.len();
                     menu = menu
@@ -4653,7 +5123,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             row()
                                 .key("cm-bulk-close")
                                 .role("button")
-            .cursor(Cursor::Pointer)
+                                .cursor(Cursor::Pointer)
                                 .w_full()
                                 .h(28.0)
                                 .px(10.0)
@@ -4667,18 +5137,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     s.close_selected_sessions();
                                 })
                                 .child(icon(&ic::CLOSE, 14.0).color(Color::srgb_u8(239, 68, 68)))
-                                .child(text(format!("Close ({count})")).font(LABEL_SM).color(Color::srgb_u8(239, 68, 68))),
+                                .child(
+                                    text(format!("Close ({count})"))
+                                        .font(LABEL_SM)
+                                        .color(Color::srgb_u8(239, 68, 68)),
+                                ),
                         )
-                        .child(ctx_row("cm-clear-sel", &ic::CLOSE, "Clear selection", "Esc").on_press(|s: &mut State| {
-                            s.context_menu = None;
-                            s.selected_sessions.clear();
-                            s.selection_anchor = None;
-                        }));
+                        .child(
+                            ctx_row("cm-clear-sel", &ic::CLOSE, "Clear selection", "Esc").on_press(
+                                |s: &mut State| {
+                                    s.context_menu = None;
+                                    s.selected_sessions.clear();
+                                    s.selection_anchor = None;
+                                },
+                            ),
+                        );
                 } else if s.sessions.len() > 1 {
-                    menu = menu.child(ctx_row("cm-close", &ic::CLOSE, "Close tab", "").on_press(move |s: &mut State| {
-                        s.context_menu = None;
-                        s.close_session(idx);
-                    }));
+                    menu = menu.child(ctx_row("cm-close", &ic::CLOSE, "Close tab", "").on_press(
+                        move |s: &mut State| {
+                            s.context_menu = None;
+                            s.close_session(idx);
+                        },
+                    ));
                 }
             }
             ContextMenuTarget::Workspace(ws_id) => {
@@ -4686,48 +5166,91 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let wid2 = ws_id.clone();
                 let wid3 = ws_id.clone();
                 menu = menu
-                    .child(ctx_row("cm-ws-new", &ic::PLUS, "New session here", "").on_press(move |s: &mut State| {
-                        s.context_menu = None;
-                        s.active_workspace = Some(wid1.clone());
-                        s.create_session();
-                    }))
-                    .child(ctx_row("cm-ws-rev", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(move |s: &mut State| {
-                        s.context_menu = None;
-                        s.active_workspace = Some(wid2.clone());
-                        s.open_panel(SidePanel::Review);
-                    }))
-                    .child(ctx_row("cm-ws-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(move |s: &mut State| {
-                        s.context_menu = None;
-                        s.active_workspace = Some(wid3.clone());
-                        s.open_panel(SidePanel::Terminal);
-                    }));
+                    .child(
+                        ctx_row("cm-ws-new", &ic::PLUS, "New session here", "").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.active_workspace = Some(wid1.clone());
+                                s.create_session();
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-ws-rev", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.active_workspace = Some(wid2.clone());
+                                s.open_panel(SidePanel::Review);
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-ws-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.active_workspace = Some(wid3.clone());
+                                s.open_panel(SidePanel::Terminal);
+                            },
+                        ),
+                    );
             }
             ContextMenuTarget::ChatArea => {
                 menu = menu
-                    .child(ctx_row("cm-chat-new", &ic::PLUS, "New session", "").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.create_session();
-                    }))
-                    .child(ctx_row("cm-chat-ws", &ic::MAGNIFYING_GLASS, "Switch workspace", "⌘K").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.open_picker();
-                    }))
-                    .child(ctx_row("cm-chat-rev", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.open_panel(SidePanel::Review);
-                    }))
-                    .child(ctx_row("cm-chat-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.open_panel(SidePanel::Terminal);
-                    }))
-                    .child(ctx_row("cm-chat-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.open_panel(SidePanel::Files);
-                    }))
-                    .child(ctx_row("cm-chat-panel", &ic::LAYOUT_RIGHT, "Toggle right panel", "").on_press(|s: &mut State| {
-                        s.context_menu = None;
-                        s.side_panel = if s.side_panel.is_some() { None } else { Some(SidePanel::Launcher) };
-                    }));
+                    .child(
+                        ctx_row("cm-chat-new", &ic::PLUS, "New session", "").on_press(
+                            |s: &mut State| {
+                                s.context_menu = None;
+                                s.create_session();
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row(
+                            "cm-chat-ws",
+                            &ic::MAGNIFYING_GLASS,
+                            "Switch workspace",
+                            "⌘K",
+                        )
+                        .on_press(|s: &mut State| {
+                            s.context_menu = None;
+                            s.open_picker();
+                        }),
+                    )
+                    .child(
+                        ctx_row("cm-chat-rev", &ic::REVIEW, "Open Review", "⌃⌘R").on_press(
+                            |s: &mut State| {
+                                s.context_menu = None;
+                                s.open_panel(SidePanel::Review);
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-chat-term", &ic::CONSOLE, "Open Terminal", "⌃⌥T").on_press(
+                            |s: &mut State| {
+                                s.context_menu = None;
+                                s.open_panel(SidePanel::Terminal);
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-chat-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(
+                            |s: &mut State| {
+                                s.context_menu = None;
+                                s.open_panel(SidePanel::Files);
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-chat-panel", &ic::LAYOUT_RIGHT, "Toggle right panel", "")
+                            .on_press(|s: &mut State| {
+                                s.context_menu = None;
+                                s.side_panel = if s.side_panel.is_some() {
+                                    None
+                                } else {
+                                    Some(SidePanel::Launcher)
+                                };
+                            }),
+                    );
             }
         }
         let scrim = el()
@@ -4736,7 +5259,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .h_full()
             .on_press(|s: &mut State| s.context_menu = None)
-            .on_secondary_press(|s: &mut State, _: PointerPress, _tx: &mut Tx| s.context_menu = None);
+            .on_secondary_press(|s: &mut State, _: PointerPress, _tx: &mut Tx| {
+                s.context_menu = None
+            });
         layered = layered
             .child(scrim)
             .child(menu.absolute(mx.max(8.0), my.max(8.0)));
@@ -4748,7 +5273,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let dw = 300.0_f32.min((wz[0] - 16.0).max(160.0));
             let dx = ax.min(wz[0] - dw - 8.0).max(8.0);
             let dy = ay + ah + 6.0;
-            let max_h = ((wz[1] - dy - 8.0).max(120.0)).min(340.0);
+            let max_h = (wz[1] - dy - 8.0).clamp(120.0, 340.0);
             let q = s.dd_query.text.trim().to_lowercase();
             let mut rows: Vec<&WorkspaceInfo> = s
                 .workspaces
@@ -4790,7 +5315,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let mut rowel = row()
                     .key(format!("dd-ws-{}", ws.id))
                     .role("button")
-            .cursor(Cursor::Pointer)
+                    .cursor(Cursor::Pointer)
                     .w_full()
                     .h(30.0)
                     .px(8.0)
@@ -4818,7 +5343,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             if s.workspaces.is_empty() {
                 dd_list = dd_list.child(
-                    el().px(8.0).py(6.0)
+                    el().px(8.0)
+                        .py(6.0)
                         .child(text("No workspaces").font(LABEL_SM).color(muted)),
                 );
             }
@@ -4845,7 +5371,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .min_h(0.0)
                         .grow(1.0)
-                        .child(dd_list.scroll(ScrollSpec { stick_bottom: false })),
+                        .child(dd_list.scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })),
                 );
             let scrim = el()
                 .key("dd-scrim")
@@ -4853,7 +5381,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .h_full()
                 .on_press(|s: &mut State| s.dropdown_anchor = None)
-                .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.dropdown_anchor = None);
+                .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| {
+                    s.dropdown_anchor = None
+                });
             let dy = dy.min((wz[1] - max_h - 8.0).max(8.0));
             layered = layered.child(scrim).child(card.absolute(dx, dy));
         }
@@ -4874,7 +5404,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .fill(k.c.scrim)
                 .cursor(Cursor::Default)
                 .on_press(|s: &mut State| s.viewing_media = None)
-                .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.viewing_media = None);
+                .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| {
+                    s.viewing_media = None
+                });
             let picture = el()
                 .key("image-viewer-picture")
                 .w_full()
@@ -4897,7 +5429,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .format_level(|n| format!("{n}%"))
             .pan_cursors(false)
             .on_close(|s: &mut State, _tx: &mut Tx| s.viewing_media = None)
-            .build(&s.image_zoom, &k, window, cx.is_reduced_motion());
+            .build(&s.image_zoom, k, window, cx.is_reduced_motion());
             layered = layered.child(scrim).child(preview);
         }
     }
@@ -5001,7 +5533,9 @@ fn main() {
             s.dark_override = Some(true);
             s.new_ws_open = true;
             s.new_ws_input = TextEdit::new("/Users/someone/dev/hermes-desk-not-there");
-            s.new_ws_error = "Cannot open /Users/someone/dev/hermes-desk-not-there: No such file or directory".to_string();
+            s.new_ws_error =
+                "Cannot open /Users/someone/dev/hermes-desk-not-there: No such file or directory"
+                    .to_string();
             s.status = "1 workspace".to_string();
         }),
         ("settings", |s: &mut State| {
@@ -5094,13 +5628,25 @@ mod term_tests {
     #[test]
     fn paste_guard_matches_opencode() {
         // bracketed paste: always sent as one paste
-        assert!(matches!(term_paste_judge("a\nb\n", true), TermPaste::Send(_)));
+        assert!(matches!(
+            term_paste_judge("a\nb\n", true),
+            TermPaste::Send(_)
+        ));
         // unbracketed single line: sent as-is
-        assert!(matches!(term_paste_judge("ls -la\n", false), TermPaste::Send(_)));
+        assert!(matches!(
+            term_paste_judge("ls -la\n", false),
+            TermPaste::Send(_)
+        ));
         // unbracketed multi-line: asks first
-        assert!(matches!(term_paste_judge("rm a\nrm b\n", false), TermPaste::Ask));
+        assert!(matches!(
+            term_paste_judge("rm a\nrm b\n", false),
+            TermPaste::Ask
+        ));
         // a forged paste-end always asks
-        assert!(matches!(term_paste_judge("x\x1b[201~y", true), TermPaste::Ask));
+        assert!(matches!(
+            term_paste_judge("x\x1b[201~y", true),
+            TermPaste::Ask
+        ));
         // trailing break stripped for the unbracketed decision
         match term_paste_judge("echo hi\n", false) {
             TermPaste::Send(t) => assert_eq!(t, "echo hi"),

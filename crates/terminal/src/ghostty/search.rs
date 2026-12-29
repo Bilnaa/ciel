@@ -147,7 +147,12 @@ impl SearchState {
             (state @ (Self::Uninit | Self::Idle { .. }), SearchEvent::Clear) => {
                 (state, SearchEffect::None)
             }
-            (Self::Active { handle, search_gen, .. }, SearchEvent::Clear) => (
+            (
+                Self::Active {
+                    handle, search_gen, ..
+                },
+                SearchEvent::Clear,
+            ) => (
                 Self::Idle {
                     handle,
                     search_gen: search_gen.wrapping_add(1),
@@ -471,6 +476,9 @@ impl<'term> SearchSnapshot<'term> {
     }
 
     pub(crate) fn viewport_matches(&self) -> impl Iterator<Item = SelectionRef<'term>> + '_ {
-        self.viewport_matches.iter().copied().map(|raw| self.wrap(raw))
+        self.viewport_matches
+            .iter()
+            .copied()
+            .map(|raw| self.wrap(raw))
     }
 }

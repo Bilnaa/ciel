@@ -19,12 +19,20 @@ impl Rgb {
 
     #[cfg(any(not(target_arch = "wasm32"), terminal_wasm_guest))]
     pub(crate) fn to_ffi(self) -> GhosttyColorRgb {
-        GhosttyColorRgb { r: self.r, g: self.g, b: self.b }
+        GhosttyColorRgb {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+        }
     }
 
     #[cfg(any(not(target_arch = "wasm32"), terminal_wasm_guest))]
     pub(crate) fn from_ffi(c: GhosttyColorRgb) -> Self {
-        Self { r: c.r, g: c.g, b: c.b }
+        Self {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
     }
 }
 

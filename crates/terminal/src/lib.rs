@@ -5,6 +5,9 @@
 
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
+// The terminal crate is aspirated from OpenCode (Rune): it keeps the whole API surface of their
+// crate, including parts Hermes Desk does not call yet.
+#![allow(dead_code)]
 
 mod compress;
 pub mod core;
@@ -23,8 +26,8 @@ pub mod types;
 pub use core::VtCore;
 pub use ffi::GhosttyKey;
 pub use grapheme::Grapheme;
-pub use types::CommandMark;
 pub use theme::{Rgb, TerminalTheme};
+pub use types::CommandMark;
 pub use types::{
     BgSpan, CellFlags, CursorShape, CursorSnapshot, FindHit, FindView, GridPoint, HyperlinkSpan,
     HyperlinkView, KeyAction, KeyInput, MouseBtn, MouseInput, MouseKind, RenderedCell, ScrollOp,

@@ -75,10 +75,18 @@ impl Executor {
 
     fn op_ls(&self, args: &Value) -> Result<Value> {
         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(1).clamp(1, 5) as usize;
+        let depth = args
+            .get("depth")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 5) as usize;
         let base = self.safe_path(rel)?;
         let mut entries = Vec::new();
-        for entry in WalkDir::new(&base).min_depth(1).max_depth(depth).sort_by_file_name() {
+        for entry in WalkDir::new(&base)
+            .min_depth(1)
+            .max_depth(depth)
+            .sort_by_file_name()
+        {
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) => continue,
@@ -112,8 +120,16 @@ impl Executor {
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("missing 'path'"))?;
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200).clamp(1, 2000) as usize;
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 2000) as usize;
         let target = self.safe_path(rel)?;
         let text = std::fs::read_to_string(&target)?;
         let lines: Vec<&str> = text.lines().collect();
@@ -169,7 +185,10 @@ impl Executor {
             .get("new_string")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("missing 'new_string'"))?;
-        let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+        let replace_all = args
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let target = self.safe_path(rel)?;
         let raw = std::fs::read_to_string(&target)?;
         let count = raw.matches(old_string).count();
@@ -239,7 +258,11 @@ impl Executor {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("missing 'command'"))?;
         let cwd_rel = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
-        let timeout_s = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 600);
+        let timeout_s = args
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(60)
+            .clamp(1, 600);
         let cwd = self.safe_path(cwd_rel)?;
 
         let mut cmd = if cfg!(windows) {
@@ -309,22 +332,34 @@ mod tests {
         assert!(exec.safe_path("../outside").is_err());
         assert!(exec.safe_path("/etc/passwd").is_err());
 
-        exec.execute("write", &json!({"path": "hello.txt", "content": "hello world\n"}))
-            .await
-            .unwrap();
+        exec.execute(
+            "write",
+            &json!({"path": "hello.txt", "content": "hello world\n"}),
+        )
+        .await
+        .unwrap();
         exec.execute(
             "patch",
             &json!({"path": "hello.txt", "old_string": "world", "new_string": "hermes"}),
         )
         .await
         .unwrap();
-        let read = exec.execute("read", &json!({"path": "hello.txt"})).await.unwrap();
+        let read = exec
+            .execute("read", &json!({"path": "hello.txt"}))
+            .await
+            .unwrap();
         assert!(read["content"].as_str().unwrap().contains("hello hermes"));
 
-        let search = exec.execute("search", &json!({"pattern": "hermes"})).await.unwrap();
+        let search = exec
+            .execute("search", &json!({"pattern": "hermes"}))
+            .await
+            .unwrap();
         assert_eq!(search["matches"].as_array().unwrap().len(), 1);
 
-        let out = exec.execute("exec", &json!({"command": "echo ok"})).await.unwrap();
+        let out = exec
+            .execute("exec", &json!({"command": "echo ok"}))
+            .await
+            .unwrap();
         assert_eq!(out["exit_code"], 0);
         assert!(out["stdout"].as_str().unwrap().contains("ok"));
 

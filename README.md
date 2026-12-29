@@ -113,6 +113,17 @@ L'agent annonce une image en fin de réponse par une ligne `MEDIA:<chemin absolu
 
 `hermes-desk-terminal` embarque `libghostty-vt` et son rendu. Il sert le terminal interactif de l'application : un vrai shell, saisi directement dans la grille, sans zone de saisie séparée.
 
+## Contrôles
+
+Les mêmes garde-fous que la CI OpenCode, en plus léger :
+
+```sh
+bash scripts/guardrails.sh         # cargo fmt --check puis clippy -D warnings
+cargo test --workspace
+```
+
+`.github/workflows/check.yml` les rejoue sur chaque PR et sur `main` (Ubuntu 24.04, cache Cargo et cache `libghostty-vt`). `rust-toolchain.toml` fixe la version de Rust du dépôt.
+
 ## Licence
 
 MIT — voir [`LICENSE`](LICENSE).

@@ -25,7 +25,9 @@ use crate::ffi::{self, *};
 use crate::types::ScrollOp;
 
 pub(crate) use self::callbacks::CallbackState;
-pub(crate) use self::refs::{HyperlinkRead, PointCoordSpace, SelectionFormat, SelectionRef, TerminalFormat};
+pub(crate) use self::refs::{
+    HyperlinkRead, PointCoordSpace, SelectionFormat, SelectionRef, TerminalFormat,
+};
 
 /// Owning non-null opaque `libghostty-vt` handle paired at construction with its matching C free
 /// function. Because `ptr` is `NonNull<c_void>`, every wrapper containing `OwnedRaw` is `!Send`
@@ -170,11 +172,8 @@ impl OwnedTerminal {
         // every option pointer matches its key's C type.
         #[allow(unsafe_code)]
         unsafe {
-            let _ = ffi::ghostty_terminal_set(
-                term,
-                GHOSTTY_TERMINAL_OPT_USERDATA,
-                self.cb.userdata(),
-            );
+            let _ =
+                ffi::ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_USERDATA, self.cb.userdata());
             let _ = ffi::ghostty_terminal_set(
                 term,
                 GHOSTTY_TERMINAL_OPT_WRITE_PTY,
@@ -337,7 +336,8 @@ impl OwnedTerminal {
         // SAFETY: `self.raw` is live and `&raw mut activity` is a valid writable `u64*`.
         #[allow(unsafe_code)]
         unsafe {
-            let _ = ffi::ghostty_terminal_compression_activity(self.raw.as_ptr(), &raw mut activity);
+            let _ =
+                ffi::ghostty_terminal_compression_activity(self.raw.as_ptr(), &raw mut activity);
         }
         activity
     }
@@ -417,11 +417,7 @@ impl OwnedTerminal {
         // valid until the next mutating call (`&self` prevents mutation while copying).
         #[allow(unsafe_code)]
         unsafe {
-            let rc = ffi::ghostty_terminal_get(
-                self.raw.as_ptr(),
-                data_key,
-                (&raw mut gs).cast(),
-            );
+            let rc = ffi::ghostty_terminal_get(self.raw.as_ptr(), data_key, (&raw mut gs).cast());
             if rc != GHOSTTY_SUCCESS
                 || gs.ptr.is_null()
                 || gs.len == 0

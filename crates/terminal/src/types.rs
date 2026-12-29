@@ -17,7 +17,10 @@ pub enum CursorShape {
 }
 
 impl CursorShape {
-    #[cfg_attr(all(target_arch = "wasm32", not(terminal_wasm_guest)), allow(dead_code))]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(terminal_wasm_guest)),
+        allow(dead_code)
+    )]
     pub(crate) fn from_render_style(v: c_int) -> Self {
         match v {
             GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK => Self::Block,
@@ -75,7 +78,10 @@ pub enum UnderlineKind {
 }
 
 impl UnderlineKind {
-    #[cfg_attr(all(target_arch = "wasm32", not(terminal_wasm_guest)), allow(dead_code))]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(terminal_wasm_guest)),
+        allow(dead_code)
+    )]
     pub(crate) fn from_ffi(v: c_int) -> Self {
         match v {
             GHOSTTY_SGR_UNDERLINE_SINGLE => Self::Single,
@@ -188,8 +194,16 @@ impl TerminalRow {
     /// Approximate heap + struct bytes retained by this extracted row.
     pub fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(self.cells.len().saturating_mul(std::mem::size_of::<RenderedCell>()))
-            .saturating_add(self.bg_spans.len().saturating_mul(std::mem::size_of::<BgSpan>()))
+            .saturating_add(
+                self.cells
+                    .len()
+                    .saturating_mul(std::mem::size_of::<RenderedCell>()),
+            )
+            .saturating_add(
+                self.bg_spans
+                    .len()
+                    .saturating_mul(std::mem::size_of::<BgSpan>()),
+            )
             .saturating_add(self.text.len())
     }
 }
@@ -275,7 +289,9 @@ pub struct HyperlinkView {
 impl HyperlinkView {
     /// The OSC 8 target URI at viewport cell (`col`, `row`), if cached.
     pub fn at(&self, col: u16, row: u16) -> Option<&str> {
-        let idx = self.spans.partition_point(|s| (s.row, s.start) <= (row, col));
+        let idx = self
+            .spans
+            .partition_point(|s| (s.row, s.start) <= (row, col));
         let span = self.spans.get(idx.checked_sub(1)?)?;
         (span.row == row && col <= span.end)
             .then(|| self.uris.get(span.uri as usize).map(|u| &**u))
@@ -291,7 +307,11 @@ impl HyperlinkView {
             .fold(0usize, usize::saturating_add);
         std::mem::size_of::<Self>()
             .saturating_add(uri_bytes)
-            .saturating_add(self.spans.len().saturating_mul(std::mem::size_of::<HyperlinkSpan>()))
+            .saturating_add(
+                self.spans
+                    .len()
+                    .saturating_mul(std::mem::size_of::<HyperlinkSpan>()),
+            )
     }
 }
 
@@ -303,7 +323,12 @@ impl TerminalSnapshot {
             rows,
             screen_rows: Vec::new(),
             cursor: CursorSnapshot::default(),
-            scrollbar: ScrollbarSnapshot { total: u64::from(rows), offset: 0, len: u64::from(rows), at_bottom: true },
+            scrollbar: ScrollbarSnapshot {
+                total: u64::from(rows),
+                offset: 0,
+                len: u64::from(rows),
+                at_bottom: true,
+            },
             fg: theme.fg,
             bg: theme.bg,
             cursor_color: theme.cursor,
@@ -342,15 +367,28 @@ impl TerminalSnapshot {
             .map(|r| r.estimated_bytes())
             .fold(0usize, usize::saturating_add);
         let find_bytes = self.find.as_ref().map_or(0, |f| {
-            f.hits.capacity().saturating_mul(std::mem::size_of::<FindHit>())
+            f.hits
+                .capacity()
+                .saturating_mul(std::mem::size_of::<FindHit>())
         });
-        let link_bytes = self.hyperlinks.as_deref().map_or(0, HyperlinkView::estimated_bytes);
+        let link_bytes = self
+            .hyperlinks
+            .as_deref()
+            .map_or(0, HyperlinkView::estimated_bytes);
         std::mem::size_of::<Self>()
-            .saturating_add(self.screen_rows.capacity().saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()))
+            .saturating_add(
+                self.screen_rows
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()),
+            )
             .saturating_add(rows_bytes)
             .saturating_add(self.title.capacity())
             .saturating_add(self.pwd.capacity())
-            .saturating_add(self.marks.capacity().saturating_mul(std::mem::size_of::<(u16, crate::CommandMark)>()))
+            .saturating_add(
+                self.marks
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u16, crate::CommandMark)>()),
+            )
             .saturating_add(find_bytes)
             .saturating_add(link_bytes)
     }
@@ -388,7 +426,10 @@ pub enum SelectionOp {
     /// point before the selection grows it backwards.
     Extend(GridPoint),
     /// Moves the selection's end by cells and rows (Shift+arrows), across line ends.
-    Nudge { dx: i16, dy: i16 },
+    Nudge {
+        dx: i16,
+        dy: i16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

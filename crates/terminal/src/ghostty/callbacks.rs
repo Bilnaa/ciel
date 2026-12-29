@@ -240,7 +240,11 @@ pub(super) unsafe extern "C" fn on_size(
 /// called synchronously with no active Rust reference to `CallbackState` and without re-entrancy.
 /// `extern "C"` aborts on panic.
 #[allow(unsafe_code)]
-pub(super) unsafe extern "C" fn on_render_hold(_term: GhosttyTerminal, userdata: *mut c_void, held: bool) {
+pub(super) unsafe extern "C" fn on_render_hold(
+    _term: GhosttyTerminal,
+    userdata: *mut c_void,
+    held: bool,
+) {
     if userdata.is_null() {
         return;
     }

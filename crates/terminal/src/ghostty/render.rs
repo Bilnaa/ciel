@@ -264,11 +264,8 @@ impl RowView<'_> {
                 (&raw mut raw_row).cast(),
             ) == GHOSTTY_SUCCESS
             {
-                let _ = ffi::ghostty_row_get(
-                    raw_row,
-                    GHOSTTY_ROW_DATA_WRAP,
-                    (&raw mut wrapped).cast(),
-                );
+                let _ =
+                    ffi::ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, (&raw mut wrapped).cast());
             }
             let cells_rc = ffi::ghostty_render_state_row_get(
                 iter,

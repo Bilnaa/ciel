@@ -16,7 +16,10 @@ use crate::ghostty::encode::{KeyEncoder, MouseEncoder};
 use crate::ghostty::render::RenderScratch;
 use crate::ghostty::{self, CallbackState, OwnedTerminal, TerminalString};
 use crate::theme::TerminalTheme;
-use crate::types::{BgSpan, FindHit, FindView, GridPoint, HyperlinkView, RenderedCell, ScrollOp, TerminalRow, VtEvent};
+use crate::types::{
+    BgSpan, FindHit, FindView, GridPoint, HyperlinkView, RenderedCell, ScrollOp, TerminalRow,
+    VtEvent,
+};
 
 /// Standard `libghostty-vt` page size (`Page.layout(std_capacity).total_size` = 392 KiB).
 const GHOSTTY_STD_PAGE_BYTES: usize = 392 * 1024;
@@ -86,11 +89,13 @@ fn scrollback_max_bytes(scrollback_lines: usize, cols: u16, rows: u16) -> usize 
         .saturating_add(GHOSTTY_STD_PAGE_BYTES * 2)
 }
 
-// SAFETY (Hermes Desk addition): `VtCore` owns every libghostty handle it holds and nothing
+// SAFETY: Hermes Desk addition. `VtCore` owns every libghostty handle it holds and nothing
 // else references them; the app keeps each instance behind a `Mutex`, so moving it to the PTY
 // reader thread and reading snapshots from the UI thread is sound.
 #[allow(unsafe_code)]
 unsafe impl Send for VtCore {}
+// SAFETY: Hermes Desk addition. See the `Send` impl above; shared access is only ever made
+// through the `Mutex`, which serialises every call into libghostty.
 #[allow(unsafe_code)]
 unsafe impl Sync for VtCore {}
 
@@ -396,7 +401,8 @@ impl VtCore {
         let prompt_id = self.marks.idle_prompt_row();
         let mut frame = self.render.update(&self.term);
         let meta = frame.meta();
-        if !meta.cursor.viewport_has_value || meta.rows == 0 || meta.cursor.viewport_y >= meta.rows {
+        if !meta.cursor.viewport_has_value || meta.rows == 0 || meta.cursor.viewport_y >= meta.rows
+        {
             return None;
         }
         let cursor_y = meta.cursor.viewport_y;
@@ -430,7 +436,9 @@ impl VtCore {
             }
             row_idx = row_idx.saturating_add(1);
         }
-        let keep_from = prompt_y.map_or(wrap_start, |py| py.min(wrap_start)).min(cursor_y);
+        let keep_from = prompt_y
+            .map_or(wrap_start, |py| py.min(wrap_start))
+            .min(cursor_y);
         Some(ClearAnchor {
             cursor_y,
             rows: meta.rows,
@@ -575,8 +583,6 @@ impl VtCore {
         self.cache_bytes_dirty = true;
     }
 
-    /// Publishes updated off-screen cache bytes to `shared` only when cache state changed.
-
     /// Approximate off-screen heap bytes held by `VtCore`'s row cache and metadata strings,
     /// excluding rows already shared with `last_viewport_rows` (counted by `TerminalSnapshot`).
     pub(crate) fn cached_row_bytes(&self) -> usize {
@@ -591,7 +597,11 @@ impl VtCore {
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(u128, Arc<TerminalRow>)>() + 8),
         );
-        total = total.saturating_add(self.row_lru.capacity().saturating_mul(std::mem::size_of::<u128>()));
+        total = total.saturating_add(
+            self.row_lru
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u128>()),
+        );
         total = total
             .saturating_add(
                 self.last_viewport_rows
@@ -671,7 +681,8 @@ fn shared_row_bytes(
             if prev == row.id {
                 false
             } else {
-                let mut set: std::collections::HashMap<u128, ()> = std::collections::HashMap::default();
+                let mut set: std::collections::HashMap<u128, ()> =
+                    std::collections::HashMap::default();
                 set.reserve(rows.len());
                 set.insert(prev, ());
                 set.insert(row.id, ());

@@ -70,20 +70,32 @@ impl PromptState {
                 PromptEffect::None
             }
             (Self::Active { row, .. }, PromptEvent::CommandStart(at)) => {
-                *self = Self::Active { row, started: Some(at) };
+                *self = Self::Active {
+                    row,
+                    started: Some(at),
+                };
                 PromptEffect::None
             }
             (Self::Idle, PromptEvent::CommandStart(_)) => {
                 *self = Self::Idle;
                 PromptEffect::None
             }
-            (Self::Active { row, started: Some(at) }, PromptEvent::CommandEnd { exit, now }) => {
+            (
+                Self::Active {
+                    row,
+                    started: Some(at),
+                },
+                PromptEvent::CommandEnd { exit, now },
+            ) => {
                 *self = Self::Idle;
                 let ms = now
                     .saturating_duration_since(at)
                     .as_millis()
                     .min(u128::from(u32::MAX)) as u32;
-                PromptEffect::Record { row, mark: CommandMark { exit, ms } }
+                PromptEffect::Record {
+                    row,
+                    mark: CommandMark { exit, ms },
+                }
             }
             // A prompt left with no command (Enter alone) ends with no `C`: nothing ran.
             (Self::Active { .. } | Self::Idle, PromptEvent::CommandEnd { .. }) => {
@@ -141,7 +153,10 @@ impl Marks {
                     .ok()
                     .and_then(|b| b.split(';').nth(1))
                     .and_then(|c| c.trim().parse().ok());
-                PromptEvent::CommandEnd { exit, now: Instant::now() }
+                PromptEvent::CommandEnd {
+                    exit,
+                    now: Instant::now(),
+                }
             }
             _ => return false,
         };
@@ -175,7 +190,11 @@ impl Marks {
         self.by_row
             .capacity()
             .saturating_mul(std::mem::size_of::<(u128, (CommandMark, Option<u64>))>() + 8)
-            .saturating_add(self.order.capacity().saturating_mul(std::mem::size_of::<u128>()))
+            .saturating_add(
+                self.order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u128>()),
+            )
     }
 
     /// Row `id`'s mark, if it has one and its text (`hash`) is the text it was made on.
@@ -200,7 +219,11 @@ enum Scan {
     /// Matched `1..6` leading bytes of `\x1b]133;`.
     Prefix(u8),
     /// Collecting OSC 133 payload bytes; `esc` is true right after seeing `0x1b`.
-    Body { buf: [u8; BODY_MAX], len: u8, esc: bool },
+    Body {
+        buf: [u8; BODY_MAX],
+        len: u8,
+        esc: bool,
+    },
 }
 
 impl Scan {
@@ -211,15 +234,20 @@ impl Scan {
             match self {
                 Self::Idle => {
                     let Some(pos) = memchr::memmem::find(rest, &PREFIX) else {
-                        if let Some(len) =
-                            (1..PREFIX.len()).rev().find(|&n| rest.ends_with(&PREFIX[..n]))
+                        if let Some(len) = (1..PREFIX.len())
+                            .rev()
+                            .find(|&n| rest.ends_with(&PREFIX[..n]))
                         {
                             *self = Self::Prefix(len as u8);
                         }
                         return None;
                     };
                     rest = &rest[pos + PREFIX.len()..];
-                    *self = Self::Body { buf: [0; BODY_MAX], len: 0, esc: false };
+                    *self = Self::Body {
+                        buf: [0; BODY_MAX],
+                        len: 0,
+                        esc: false,
+                    };
                 }
                 Self::Prefix(matched) => {
                     let (&b, tail) = rest.split_first()?;
@@ -229,25 +257,40 @@ impl Scan {
                         && b == want
                     {
                         if idx + 1 == PREFIX.len() {
-                            *self = Self::Body { buf: [0; BODY_MAX], len: 0, esc: false };
+                            *self = Self::Body {
+                                buf: [0; BODY_MAX],
+                                len: 0,
+                                esc: false,
+                            };
                         } else {
                             *matched += 1;
                         }
                     } else {
-                        *self = if b == 0x1b { Self::Prefix(1) } else { Self::Idle };
+                        *self = if b == 0x1b {
+                            Self::Prefix(1)
+                        } else {
+                            Self::Idle
+                        };
                     }
                 }
                 Self::Body { buf, len, esc } => {
                     let (&b, tail) = rest.split_first()?;
                     rest = tail;
                     if b == 0x07 || (*esc && b == b'\\') {
-                        let done = MarkBody { buf: *buf, len: *len };
+                        let done = MarkBody {
+                            buf: *buf,
+                            len: *len,
+                        };
                         *self = Self::Idle;
                         return Some((total - rest.len(), done));
                     }
                     if *esc {
                         // ESC then something else: not a terminator, so not a mark.
-                        *self = if b == 0x1b { Self::Prefix(1) } else { Self::Idle };
+                        *self = if b == 0x1b {
+                            Self::Prefix(1)
+                        } else {
+                            Self::Idle
+                        };
                     } else if b == 0x1b {
                         *esc = true;
                     } else if usize::from(*len) < BODY_MAX {

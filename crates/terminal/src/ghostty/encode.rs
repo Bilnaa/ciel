@@ -245,7 +245,13 @@ impl MouseEncoder {
         let cell_width = params.cell_width.max(1);
         let cell_height = params.cell_height.max(1);
         let mode_mask = mouse_mode_mask(term);
-        let cfg = (mode_mask, params.columns, params.rows, cell_width, cell_height);
+        let cfg = (
+            mode_mask,
+            params.columns,
+            params.rows,
+            cell_width,
+            cell_height,
+        );
         let cfg_changed = self.last_cfg != Some(cfg);
         let action = match params.action {
             MouseKind::Press => GHOSTTY_MOUSE_ACTION_PRESS,

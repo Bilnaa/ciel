@@ -258,7 +258,11 @@ impl OwnedTerminal {
             }
             &stack[..boundaries.len()]
         } else {
-            heap = boundaries.iter().copied().map(u32::from).collect::<Vec<u32>>();
+            heap = boundaries
+                .iter()
+                .copied()
+                .map(u32::from)
+                .collect::<Vec<u32>>();
             &heap
         };
         let opts = GhosttyTerminalSelectWordOptions {

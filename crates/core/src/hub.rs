@@ -115,12 +115,13 @@ async fn health(State(state): State<Arc<HubState>>) -> impl IntoResponse {
     }))
 }
 
-async fn list_workspaces(
-    State(state): State<Arc<HubState>>,
-    headers: HeaderMap,
-) -> Response {
+async fn list_workspaces(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let map = state.workspaces.lock().await;
     let mut list: Vec<WorkspaceInfo> = map.values().map(|e| e.info.clone()).collect();
@@ -134,7 +135,11 @@ async fn agent_register(
     Json(req): Json<RegisterRequest>,
 ) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let ws_id = slugify(
         req.id
@@ -179,7 +184,11 @@ async fn agent_unregister(
     Json(req): Json<UnregisterReq>,
 ) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let mut map = state.workspaces.lock().await;
     let removed = map.remove(&req.id).is_some();
@@ -198,13 +207,21 @@ async fn agent_poll(
     Query(q): Query<PollQuery>,
 ) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let timeout = Duration::from_secs(q.timeout.unwrap_or(25).clamp(1, 60));
     let notify = {
         let mut map = state.workspaces.lock().await;
         let Some(ws) = map.get_mut(&q.id) else {
-            return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "workspace not registered"}))).into_response();
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"ok": false, "error": "workspace not registered"})),
+            )
+                .into_response();
         };
         ws.info.last_seen = now_secs();
         if let Some(req) = ws.queue.pop_front() {
@@ -216,7 +233,11 @@ async fn agent_poll(
     let _ = tokio::time::timeout(timeout, notify.notified()).await;
     let mut map = state.workspaces.lock().await;
     let Some(ws) = map.get_mut(&q.id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "workspace not registered"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "workspace not registered"})),
+        )
+            .into_response();
     };
     ws.info.last_seen = now_secs();
     if let Some(req) = ws.queue.pop_front() {
@@ -232,7 +253,11 @@ async fn agent_reply(
     Json(resp): Json<ToolResponse>,
 ) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let mut map = state.workspaces.lock().await;
     if let Some(ws) = map.get_mut(&resp.workspace_id) {
@@ -241,7 +266,11 @@ async fn agent_reply(
             return Json(json!({"ok": true})).into_response();
         }
     }
-    (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "unknown request"}))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"ok": false, "error": "unknown request"})),
+    )
+        .into_response()
 }
 
 async fn call_workspace(
@@ -251,14 +280,22 @@ async fn call_workspace(
     Json(req): Json<CallRequest>,
 ) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let req_id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     {
         let mut map = state.workspaces.lock().await;
         let Some(ws) = map.get_mut(&ws_id) else {
-            return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "workspace not found"}))).into_response();
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"ok": false, "error": "workspace not found"})),
+            )
+                .into_response();
         };
         ws.pending.insert(req_id.clone(), tx);
         ws.queue.push_back(ToolRequest {
@@ -272,13 +309,21 @@ async fn call_workspace(
     let timeout = Duration::from_secs(req.timeout.clamp(1, 600));
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(resp)) => Json(resp).into_response(),
-        Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": "agent disconnected"}))).into_response(),
+        Ok(Err(_)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": "agent disconnected"})),
+        )
+            .into_response(),
         Err(_) => {
             let mut map = state.workspaces.lock().await;
             if let Some(ws) = map.get_mut(&ws_id) {
                 ws.pending.remove(&req_id);
             }
-            (StatusCode::GATEWAY_TIMEOUT, Json(json!({"ok": false, "error": "tool call timed out"}))).into_response()
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({"ok": false, "error": "tool call timed out"})),
+            )
+                .into_response()
         }
     }
 }
@@ -302,10 +347,19 @@ async fn chat_endpoint(
     Json(req): Json<ChatRequest>,
 ) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let ws_info = if let Some(ref wid) = req.workspace_id {
-        state.workspaces.lock().await.get(wid).map(|w| w.info.clone())
+        state
+            .workspaces
+            .lock()
+            .await
+            .get(wid)
+            .map(|w| w.info.clone())
     } else {
         None
     };
@@ -319,16 +373,33 @@ async fn chat_endpoint(
     if state.cfg.echo_mode {
         let ws_id = ws_info.as_ref().map(|w| w.id.as_str()).unwrap_or("none");
         let reply = format!("[echo:{ws_id}] {}", req.message);
-        let sid = req.session_id.unwrap_or_else(|| format!("echo-{session_key}"));
+        let sid = req
+            .session_id
+            .unwrap_or_else(|| format!("echo-{session_key}"));
         if req.stream {
             let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
             let reply_clone = reply.clone();
             let sid_clone = sid.clone();
             tokio::spawn(async move {
-                let delta = ChatEvent::Delta { content: reply_clone.clone() };
-                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&delta).unwrap()))).await;
-                let done = ChatEvent::Done { session_id: Some(sid_clone), reply: reply_clone, input_tokens: 0, output_tokens: 0 };
-                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&done).unwrap()))).await;
+                let delta = ChatEvent::Delta {
+                    content: reply_clone.clone(),
+                };
+                let _ = tx
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&delta).unwrap())
+                    ))
+                    .await;
+                let done = ChatEvent::Done {
+                    session_id: Some(sid_clone),
+                    reply: reply_clone,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                };
+                let _ = tx
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&done).unwrap())
+                    ))
+                    .await;
             });
             return Sse::new(ReceiverStream::new(rx))
                 .keep_alive(KeepAlive::default())
@@ -363,7 +434,10 @@ async fn chat_endpoint(
         .http
         .post(&state.cfg.hermes_url)
         .bearer_auth(&state.cfg.hermes_key)
-        .header("X-Hermes-Session-Key", format!("desk-{}", slugify(&session_key)))
+        .header(
+            "X-Hermes-Session-Key",
+            format!("desk-{}", slugify(&session_key)),
+        )
         .json(&body);
     if let Some(ref sid) = existing_sid {
         http_req = http_req.header("X-Hermes-Session-Id", sid);
@@ -393,7 +467,11 @@ async fn chat_endpoint(
                 }
                 Json(json!({"ok": true, "reply": reply, "session_id": new_sid})).into_response()
             }
-            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok": false, "error": e.to_string()})),
+            )
+                .into_response(),
         }
     } else {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
@@ -421,23 +499,38 @@ async fn chat_endpoint(
                 .http
                 .post(&runs_url)
                 .bearer_auth(&state_clone.cfg.hermes_key)
-                .header("X-Hermes-Session-Key", format!("desk-{}", slugify(&session_key_clone)))
+                .header(
+                    "X-Hermes-Session-Key",
+                    format!("desk-{}", slugify(&session_key_clone)),
+                )
                 .json(&run_body)
                 .send()
                 .await;
             let create_resp = match create_resp {
                 Ok(r) => r,
                 Err(e) => {
-                    let ev = ChatEvent::Error { error: e.to_string() };
-                    let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                    let ev = ChatEvent::Error {
+                        error: e.to_string(),
+                    };
+                    let _ = tx
+                        .send(Ok(
+                            Event::default().data(serde_json::to_string(&ev).unwrap())
+                        ))
+                        .await;
                     return;
                 }
             };
             if !create_resp.status().is_success() {
                 let status = create_resp.status();
                 let detail = create_resp.text().await.unwrap_or_default();
-                let ev = ChatEvent::Error { error: format!("Hermes /v1/runs HTTP {status}: {detail}") };
-                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                let ev = ChatEvent::Error {
+                    error: format!("Hermes /v1/runs HTTP {status}: {detail}"),
+                };
+                let _ = tx
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&ev).unwrap())
+                    ))
+                    .await;
                 return;
             }
             let created: Value = create_resp.json().await.unwrap_or(json!({}));
@@ -447,11 +540,21 @@ async fn chat_endpoint(
                 .map(String::from)
                 .or(existing_sid);
             if let Some(ref sid) = new_sid {
-                state_clone.sessions.lock().await.insert(session_key_clone, sid.clone());
+                state_clone
+                    .sessions
+                    .lock()
+                    .await
+                    .insert(session_key_clone, sid.clone());
             }
             if run_id.is_empty() {
-                let ev = ChatEvent::Error { error: "Hermes /v1/runs returned empty run_id".to_string() };
-                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                let ev = ChatEvent::Error {
+                    error: "Hermes /v1/runs returned empty run_id".to_string(),
+                };
+                let _ = tx
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&ev).unwrap())
+                    ))
+                    .await;
                 return;
             }
             let events_url = format!("{base}/v1/runs/{run_id}/events");
@@ -464,16 +567,28 @@ async fn chat_endpoint(
             {
                 Ok(r) => r,
                 Err(e) => {
-                    let ev = ChatEvent::Error { error: e.to_string() };
-                    let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                    let ev = ChatEvent::Error {
+                        error: e.to_string(),
+                    };
+                    let _ = tx
+                        .send(Ok(
+                            Event::default().data(serde_json::to_string(&ev).unwrap())
+                        ))
+                        .await;
                     return;
                 }
             };
             if !resp.status().is_success() {
                 let status = resp.status();
                 let detail = resp.text().await.unwrap_or_default();
-                let ev = ChatEvent::Error { error: format!("Hermes events HTTP {status}: {detail}") };
-                let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                let ev = ChatEvent::Error {
+                    error: format!("Hermes events HTTP {status}: {detail}"),
+                };
+                let _ = tx
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&ev).unwrap())
+                    ))
+                    .await;
                 return;
             }
             let mut full_reply = String::new();
@@ -487,12 +602,16 @@ async fn chat_endpoint(
                 while let Some(pos) = buf.find('\n') {
                     let line = buf[..pos].trim().to_string();
                     buf.drain(..=pos);
-                    let Some(data) = line.strip_prefix("data:") else { continue };
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
                     let data = data.trim();
                     if data.is_empty() || data == "[DONE]" {
                         continue;
                     }
-                    let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
                     let kind = v["event"].as_str().unwrap_or("");
                     let out_ev = match kind {
                         "message.delta" => {
@@ -501,7 +620,9 @@ async fn chat_endpoint(
                                 None
                             } else {
                                 full_reply.push_str(delta);
-                                Some(ChatEvent::Delta { content: delta.to_string() })
+                                Some(ChatEvent::Delta {
+                                    content: delta.to_string(),
+                                })
                             }
                         }
                         "tool.started" => Some(ChatEvent::ToolStart {
@@ -518,7 +639,13 @@ async fn chat_endpoint(
                         }),
                         "reasoning.available" => {
                             let t = v["text"].as_str().unwrap_or("");
-                            if t.is_empty() { None } else { Some(ChatEvent::Reasoning { text: t.to_string() }) }
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(ChatEvent::Reasoning {
+                                    text: t.to_string(),
+                                })
+                            }
                         }
                         "run.failed" => {
                             let err = v["error"].as_str().unwrap_or("run failed").to_string();
@@ -539,12 +666,25 @@ async fn chat_endpoint(
                         _ => None,
                     };
                     if let Some(ev) = out_ev {
-                        let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))).await;
+                        let _ = tx
+                            .send(Ok(
+                                Event::default().data(serde_json::to_string(&ev).unwrap())
+                            ))
+                            .await;
                     }
                 }
             }
-            let done = ChatEvent::Done { session_id: new_sid, reply: full_reply, input_tokens, output_tokens };
-            let _ = tx.send(Ok(Event::default().data(serde_json::to_string(&done).unwrap()))).await;
+            let done = ChatEvent::Done {
+                session_id: new_sid,
+                reply: full_reply,
+                input_tokens,
+                output_tokens,
+            };
+            let _ = tx
+                .send(Ok(
+                    Event::default().data(serde_json::to_string(&done).unwrap())
+                ))
+                .await;
         });
         Sse::new(ReceiverStream::new(rx))
             .keep_alive(KeepAlive::default())
@@ -595,30 +735,58 @@ async fn media_file(
     Query(q): Query<MediaQuery>,
 ) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let raw = PathBuf::from(q.path.trim());
     if !raw.is_absolute() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "path must be absolute"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "path must be absolute"})),
+        )
+            .into_response();
     }
     let Ok(canon) = tokio::fs::canonicalize(&raw).await else {
-        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "not found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "not found"})),
+        )
+            .into_response();
     };
     let mut roots: Vec<PathBuf> = vec![PathBuf::from("/tmp")];
     if let Ok(home) = std::env::var("HOME") {
         roots.push(PathBuf::from(home));
     }
     if !roots.iter().any(|root| canon.starts_with(root)) {
-        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "path outside allowed roots"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "path outside allowed roots"})),
+        )
+            .into_response();
     }
     let Ok(meta) = tokio::fs::metadata(&canon).await else {
-        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "not found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "not found"})),
+        )
+            .into_response();
     };
     if !meta.is_file() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "not a regular file"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "not a regular file"})),
+        )
+            .into_response();
     }
     if meta.len() > 64 * 1024 * 1024 {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"ok": false, "error": "file too large"}))).into_response();
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"ok": false, "error": "file too large"})),
+        )
+            .into_response();
     }
     match tokio::fs::read(&canon).await {
         Ok(bytes) => (
@@ -626,16 +794,21 @@ async fn media_file(
             bytes,
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
-async fn list_sessions(
-    State(state): State<Arc<HubState>>,
-    headers: HeaderMap,
-) -> Response {
+async fn list_sessions(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let Some(ref db_path) = state.cfg.hermes_db else {
         return Json(json!({"ok": true, "sessions": []})).into_response();
@@ -643,10 +816,9 @@ async fn list_sessions(
     if !db_path.is_file() {
         return Json(json!({"ok": true, "sessions": []})).into_response();
     }
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
         return Json(json!({"ok": true, "sessions": []})).into_response();
     };
     let mut stmt = match conn.prepare(
@@ -674,9 +846,17 @@ async fn list_sessions(
 
 /// Title Hermes keeps for a session (`sessions.title` in the profile's state.db), so the
 /// desktop shows the same label as Discord instead of the first words of the prompt.
-async fn session_title(State(state): State<Arc<HubState>>, headers: HeaderMap, Query(q): Query<SessionQuery>) -> Response {
+async fn session_title(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(q): Query<SessionQuery>,
+) -> Response {
     if !state.check_auth(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
     }
     let Some(ref db_path) = state.cfg.hermes_db else {
         return Json(json!({"ok": true, "title": null})).into_response();
@@ -684,10 +864,9 @@ async fn session_title(State(state): State<Arc<HubState>>, headers: HeaderMap, Q
     if !db_path.is_file() {
         return Json(json!({"ok": true, "title": null})).into_response();
     }
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
         return Json(json!({"ok": true, "title": null})).into_response();
     };
     let title: Option<String> = conn

@@ -14,7 +14,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 
 #[derive(Parser)]
-#[command(name = "hermes-desk", version, about = "Remote workspace & desktop bridge for Hermes Agent")]
+#[command(
+    name = "hermes-desk",
+    version,
+    about = "Remote workspace & desktop bridge for Hermes Agent"
+)]
 struct Cli {
     #[arg(long, global = true)]
     server: Option<String>,

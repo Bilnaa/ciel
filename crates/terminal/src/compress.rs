@@ -39,12 +39,20 @@ pub(crate) enum StepOutcome {
 pub(crate) enum Event {
     /// Worker woke or finished draining commands/output; `activity` is the opaque token from
     /// `ghostty_terminal_compression_activity`, `cache_warm` is whether `row_cache` holds entries.
-    Tick { activity: u64, cache_warm: bool, now: Instant },
+    Tick {
+        activity: u64,
+        cache_warm: bool,
+        now: Instant,
+    },
     /// A history read (e.g. formatter serialization or selection extraction) may have decompressed
     /// cold pages without advancing Ghostty's `activity_serial` token.
     Decompressed { now: Instant },
     /// Outcome of one incremental compression step executed by the caller.
-    Stepped { outcome: StepOutcome, activity: u64, now: Instant },
+    Stepped {
+        outcome: StepOutcome,
+        activity: u64,
+        now: Instant,
+    },
 }
 
 /// Effect returned by [`Compress::step`] for the worker to execute.
@@ -69,7 +77,11 @@ pub(crate) enum Compress {
     /// and compressing.
     Waiting { activity: u64, at: Instant },
     /// Incremental compression pass in progress while `activity` stays unchanged.
-    Stepping { activity: u64, at: Instant, steps: usize },
+    Stepping {
+        activity: u64,
+        at: Instant,
+        steps: usize,
+    },
     /// Target cannot reclaim retained mappings (e.g. `wasm32`); quiet at `activity`.
     CacheOnlyQuiet { activity: u64 },
     /// Target cannot reclaim retained mappings; waiting until `at` to trim `row_cache`.
@@ -83,7 +95,10 @@ impl Compress {
         if activity == 0 {
             Self::Quiet { activity }
         } else {
-            Self::Waiting { activity, at: now + IDLE_DELAY }
+            Self::Waiting {
+                activity,
+                at: now + IDLE_DELAY,
+            }
         }
     }
 
@@ -100,57 +115,139 @@ impl Compress {
     /// Pure state transition returning the next state and at most one caller-executed [`Action`].
     pub(crate) fn step(self, event: Event) -> (Self, Action) {
         match (self, event) {
-            (Self::Quiet { activity: prev }, Event::Tick { activity, cache_warm, now }) => {
+            (
+                Self::Quiet { activity: prev },
+                Event::Tick {
+                    activity,
+                    cache_warm,
+                    now,
+                },
+            ) => {
                 if activity != prev || cache_warm {
-                    (Self::Waiting { activity, at: now + IDLE_DELAY }, Action::Nothing)
+                    (
+                        Self::Waiting {
+                            activity,
+                            at: now + IDLE_DELAY,
+                        },
+                        Action::Nothing,
+                    )
                 } else {
                     (self, Action::Nothing)
                 }
             }
             (Self::Waiting { activity: prev, at }, Event::Tick { activity, now, .. }) => {
                 if activity != prev {
-                    (Self::Waiting { activity, at: now + IDLE_DELAY }, Action::Nothing)
+                    (
+                        Self::Waiting {
+                            activity,
+                            at: now + IDLE_DELAY,
+                        },
+                        Action::Nothing,
+                    )
                 } else if now >= at {
-                    (Self::Stepping { activity, at: now, steps: 0 }, Action::TrimAndStep)
+                    (
+                        Self::Stepping {
+                            activity,
+                            at: now,
+                            steps: 0,
+                        },
+                        Action::TrimAndStep,
+                    )
                 } else {
                     (self, Action::Nothing)
                 }
             }
-            (Self::Stepping { activity: prev, at, steps }, Event::Tick { activity, now, .. }) => {
+            (
+                Self::Stepping {
+                    activity: prev,
+                    at,
+                    steps,
+                },
+                Event::Tick { activity, now, .. },
+            ) => {
                 if activity != prev {
-                    (Self::Waiting { activity, at: now + IDLE_DELAY }, Action::Nothing)
+                    (
+                        Self::Waiting {
+                            activity,
+                            at: now + IDLE_DELAY,
+                        },
+                        Action::Nothing,
+                    )
                 } else if now >= at {
-                    (Self::Stepping { activity, at: now, steps }, Action::Step)
+                    (
+                        Self::Stepping {
+                            activity,
+                            at: now,
+                            steps,
+                        },
+                        Action::Step,
+                    )
                 } else {
                     (self, Action::Nothing)
                 }
             }
-            (Self::Quiet { activity } | Self::Waiting { activity, .. } | Self::Stepping { activity, .. }, Event::Decompressed { now }) => {
-                (Self::Waiting { activity, at: now + IDLE_DELAY }, Action::Nothing)
-            }
-            (Self::Stepping { steps, .. }, Event::Stepped { outcome, activity, now }) => {
-                match outcome {
-                    StepOutcome::Pending if steps + 1 < MAX_STEPS_PER_PASS => {
-                        (Self::Stepping { activity, at: now + STEP_INTERVAL, steps: steps + 1 }, Action::Nothing)
-                    }
-                    StepOutcome::Pending | StepOutcome::Complete => {
-                        (Self::Quiet { activity }, Action::Nothing)
-                    }
-                    StepOutcome::Unsupported => {
-                        (Self::CacheOnlyQuiet { activity }, Action::Nothing)
-                    }
+            (
+                Self::Quiet { activity }
+                | Self::Waiting { activity, .. }
+                | Self::Stepping { activity, .. },
+                Event::Decompressed { now },
+            ) => (
+                Self::Waiting {
+                    activity,
+                    at: now + IDLE_DELAY,
+                },
+                Action::Nothing,
+            ),
+            (
+                Self::Stepping { steps, .. },
+                Event::Stepped {
+                    outcome,
+                    activity,
+                    now,
+                },
+            ) => match outcome {
+                StepOutcome::Pending if steps + 1 < MAX_STEPS_PER_PASS => (
+                    Self::Stepping {
+                        activity,
+                        at: now + STEP_INTERVAL,
+                        steps: steps + 1,
+                    },
+                    Action::Nothing,
+                ),
+                StepOutcome::Pending | StepOutcome::Complete => {
+                    (Self::Quiet { activity }, Action::Nothing)
                 }
-            }
-            (Self::CacheOnlyQuiet { activity: prev }, Event::Tick { activity, cache_warm, now }) => {
+                StepOutcome::Unsupported => (Self::CacheOnlyQuiet { activity }, Action::Nothing),
+            },
+            (
+                Self::CacheOnlyQuiet { activity: prev },
+                Event::Tick {
+                    activity,
+                    cache_warm,
+                    now,
+                },
+            ) => {
                 if activity != prev || cache_warm {
-                    (Self::CacheOnlyWaiting { activity, at: now + IDLE_DELAY }, Action::Nothing)
+                    (
+                        Self::CacheOnlyWaiting {
+                            activity,
+                            at: now + IDLE_DELAY,
+                        },
+                        Action::Nothing,
+                    )
                 } else {
                     (self, Action::Nothing)
                 }
             }
             (Self::CacheOnlyWaiting { activity: prev, at }, Event::Tick { activity, now, .. }) => {
                 if activity != prev {
-                    (Self::CacheOnlyWaiting { activity, at: now + IDLE_DELAY }, Action::Nothing)
+                    (
+                        Self::CacheOnlyWaiting {
+                            activity,
+                            at: now + IDLE_DELAY,
+                        },
+                        Action::Nothing,
+                    )
                 } else if now >= at {
                     (Self::CacheOnlyQuiet { activity }, Action::TrimOnly)
                 } else {
@@ -167,7 +264,11 @@ pub(crate) fn run(state: &mut Compress, core: &mut VtCore) {
     let now = Instant::now();
     let activity = core.compression_activity();
     let cache_warm = core.has_cached_rows();
-    let (next, action) = state.step(Event::Tick { activity, cache_warm, now });
+    let (next, action) = state.step(Event::Tick {
+        activity,
+        cache_warm,
+        now,
+    });
     *state = next;
     match action {
         Action::Nothing => {}
@@ -178,7 +279,11 @@ pub(crate) fn run(state: &mut Compress, core: &mut VtCore) {
             }
             let outcome = core.compress_incremental();
             let activity = core.compression_activity();
-            let (after, _) = state.step(Event::Stepped { outcome, activity, now: Instant::now() });
+            let (after, _) = state.step(Event::Stepped {
+                outcome,
+                activity,
+                now: Instant::now(),
+            });
             *state = after;
         }
     }

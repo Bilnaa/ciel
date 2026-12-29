@@ -36,7 +36,10 @@ impl Grapheme {
         self.0
     }
 
-    #[cfg_attr(any(not(target_arch = "wasm32"), terminal_wasm_guest), allow(dead_code))]
+    #[cfg_attr(
+        any(not(target_arch = "wasm32"), terminal_wasm_guest),
+        allow(dead_code)
+    )]
     pub(crate) const fn from_raw(raw: u32) -> Self {
         Self(raw)
     }

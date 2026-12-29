@@ -50,8 +50,7 @@ impl Config {
         let mut cfg = if path.is_file() {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            toml::from_str(&raw)
-                .with_context(|| format!("failed to parse {}", path.display()))?
+            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?
         } else {
             Self::default()
         };
@@ -71,8 +70,7 @@ impl Config {
                 cfg.hermes_url = v;
             }
         }
-        if let Ok(v) = std::env::var("HERMES_API_KEY")
-            .or_else(|_| std::env::var("API_SERVER_KEY"))
+        if let Ok(v) = std::env::var("HERMES_API_KEY").or_else(|_| std::env::var("API_SERVER_KEY"))
         {
             if !v.is_empty() {
                 cfg.hermes_key = v;
