@@ -1,0 +1,16 @@
+[package]
+name = "hermes-desk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hermes-desk-app"
+path = "src/main.rs"
+
+[dependencies]
+hermes-desk-core = { path = "../core" }
+hostname.workspace = true
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "d949f1f27a64b4b57fba12456c30ff377df851e2" }
+tokio.workspace = true
+uuid.workspace = true
