@@ -27,6 +27,10 @@ const HERO: TextStyle = TextStyle::new(24.0, 560.0).lh(30.0).tracking(-0.04);
 const BADGE: TextStyle = TextStyle::new(10.0, 650.0).lh(12.0);
 /// OpenCode `keycap::LABEL_MD` (11 pt weight 530) for 18 pt keycap chips.
 const KEYCAP: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05);
+/// OpenCode narrow session switcher tab (`narrow/src/session.rs`: 13 / 16 at 440, -0.04 tracking).
+const NARROW_TAB: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+/// OpenCode narrow More rows (`MENU`: 13 / 24 at 440).
+const NARROW_MENU: TextStyle = TextStyle::new(13.0, 440.0).lh(24.0);
 const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 
 const SIDEBAR_W: f32 = 240.0;
@@ -315,6 +319,7 @@ struct State {
     selection_anchor: Option<usize>,
     dropdown_anchor: Option<&'static str>,
     panel_menu_open: bool,
+    narrow_more_open: bool,
     chat_w: f32,
     chat_drag: Option<f32>,
     chat_eff: std::cell::Cell<f32>,
@@ -404,6 +409,7 @@ impl State {
             selection_anchor: None,
             dropdown_anchor: None,
             panel_menu_open: false,
+            narrow_more_open: false,
             chat_w: saved.chat_w,
             chat_drag: None,
             chat_eff: std::cell::Cell::new(600.0),
@@ -1831,6 +1837,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let border = k.c.border_base;
     let fg = k.c.text_base;
     let muted = k.c.text_muted;
+    let faint = muted.alpha(0.45);
     let hover_bg = fg.alpha(0.06);
     let pressed_bg = fg.alpha(0.10);
 
@@ -2638,7 +2645,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     };
 
-    let panel_frame = el()
+    let mut panel_frame = el()
         .key("panel-frame")
         .grow(1.0)
         .shrink()
@@ -2660,8 +2667,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         body = body.pl(8.0);
     }
-    body = body.child(panel_frame);
-    if let Some(panel) = s.side_panel.clone().filter(|_| !narrow) {
+    let panel_frame = Some(panel_frame);
+    let mut panel_frame = panel_frame;
+    if !narrow {
+        body = body.child(panel_frame.take().unwrap());
+    }
+    let mut narrow_side: Option<El> = None;
+    if let Some(panel) = s.side_panel.clone() {
         // --- OpenCode side panel (features/panels): 48 pt tab strip (28 pt tabs, 6 radius, 8 apart,
         // `+` add button) above the pane body; the New Tab view is a centered 560 pt column of 41 pt
         // launcher cards with 18 pt keycap chords (`view/strip.rs`, `menus.rs`, `keycap.rs`).
@@ -2912,8 +2924,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let avail = (win_w - sidebar_used - 8.0 - 8.0 - 8.0).max(0.0);
         let resized = s.chat_w > 0.0;
         let chat_floor = if resized { CHAT_MIN_W } else { CHAT_FIT_W };
-        let side_open = s.side_panel.is_some() && !narrow;
-        let (chat_w, side_w) = if !side_open {
+        let side_open = s.side_panel.is_some();
+        let (chat_w, side_w) = if narrow {
+            (0.0, avail)
+        } else if !side_open {
             (avail, 0.0)
         } else {
             let min_total = chat_floor + SIDE_MIN_W;
@@ -2948,23 +2962,27 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
             });
         let side_shown = side_open;
-        if side_shown {
+        if side_shown && !narrow {
             body = body.child(handle);
         }
 
-        body = body.child(
-            el().key("side-region")
-                .w(side_w)
-                .h_full()
-                .radius(10.0)
-                .fill(bg)
-                .border(1.0, border)
-                .clip_soft(10.0)
-                .child(col().w_full().h_full().min_h(0.0).child(tab_bar).child(content)),
-        );
+        let side_region = el()
+            .key("side-region")
+            .w(side_w)
+            .h_full()
+            .radius(10.0)
+            .fill(bg)
+            .border(1.0, border)
+            .clip_soft(10.0)
+            .child(col().w_full().h_full().min_h(0.0).child(tab_bar).child(content));
+        if narrow {
+            narrow_side = Some(side_region);
+        } else {
+            body = body.child(side_region);
+        }
 
         // The tab strip's `+` add menu (opencode-ui popover: 220 wide, option rows with keycaps).
-        if s.panel_menu_open {
+        if !narrow && s.panel_menu_open {
             if let Some([ax, ay, _aw, ah]) = rune::memo::window_layout("panel-add") {
                 let opts: [(&'static str, &'static Icon, &'static str, [&str; 3], SidePanel); 3] = [
                     ("add-review", &ic::REVIEW, "Review", ["⌃", "⌘", "R"], SidePanel::Review),
@@ -3021,6 +3039,124 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 );
                 body = body.child(menu.absolute(mx, ay + ah + 4.0));
             }
+        }
+    }
+
+    // OpenCode narrow shell (`features/narrow/src/session.rs`): below 768 pt the session page
+    // shows a 36 pt switcher — Session / Modification / Plus… — each view an equal share, the
+    // picked one in text over a 1 pt faint rule; Plus… opens the More sheet.
+    if narrow {
+        let active_tab: &'static str = match &s.side_panel {
+            None => "Session",
+            Some(SidePanel::Review) => "Modification",
+            Some(SidePanel::Launcher) => "Plus…",
+            Some(_) => "Plus…",
+        };
+        let ntab = |key: &'static str, label: &'static str, selected: bool, on: &'static str| -> El {
+            let mut t = row()
+                .key(key)
+                .role("tab")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .pb(7.0)
+                .center()
+                .hover_group()
+                .border_sides([0.0, 0.0, 1.0, 0.0], if selected { faint } else { Color::TRANSPARENT })
+                .child(text(label).font(NARROW_TAB).color(if selected { fg } else { muted }));
+            t = match on {
+                "session" => t.on_press(|s: &mut State| {
+                    s.side_panel = None;
+                    s.close_term_session();
+                    s.narrow_more_open = false;
+                }),
+                "changes" => t.on_press(|s: &mut State| {
+                    s.narrow_more_open = false;
+                    s.close_term_session();
+                    s.open_panel(SidePanel::Review);
+                }),
+                _ => t.on_press(|s: &mut State| s.narrow_more_open = !s.narrow_more_open),
+            };
+            t
+        };
+        let bar = row()
+            .key("narrow-view-tabs")
+            .role("tablist")
+            .w_full()
+            .h(36.0)
+            .min_h(36.0)
+            .child(ntab("narrow-tab-session", "Session", active_tab == "Session", "session"))
+            .child(ntab("narrow-tab-changes", "Modification", active_tab == "Modification", "changes"))
+            .child(ntab("narrow-tab-more", "Plus…", active_tab == "Plus…" || s.narrow_more_open, "more"));
+
+        let mut ncol = col().key("narrow-col").w_full().h_full().min_h(0.0).gap(6.0);
+        ncol = ncol.child(bar);
+        ncol = ncol.child(match narrow_side {
+            Some(region) => region.w_full().grow(1.0).min_h(0.0),
+            None => panel_frame.take().unwrap(),
+        });
+        body = body.child(ncol);
+
+        if s.narrow_more_open {
+            let wrow = |key: &'static str, glyph: &'static Icon, label: &'static str, hint: &'static str| -> El {
+                row()
+                    .key(key)
+                    .role("menuitem")
+                    .w_full()
+                    .h(44.0)
+                    .px(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .child(icon(glyph, 16.0).color(muted))
+                    .child(text(label).font(NARROW_MENU).color(fg).grow(1.0))
+                    .child(text(hint).font(BADGE).color(muted))
+            };
+            let sheet = col()
+                .key("narrow-more-sheet")
+                .w((win_w_early - 24.0).max(240.0))
+                .radius(10.0)
+                .fill(surface_raised)
+                .border(1.0, border)
+                .clip_soft(10.0)
+                .box_shadow(Shadow {
+                    y: 10.0,
+                    blur: 28.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(if dark { 0.5 } else { 0.2 }),
+                    ..Shadow::default()
+                })
+                .child(wrow("nm-terminal", &ic::CONSOLE, "Terminal", "⌃⌥T").on_press(|s: &mut State| {
+                    s.narrow_more_open = false;
+                    s.open_panel(SidePanel::Terminal);
+                }))
+                .child(wrow("nm-files", &ic::CODE_LINES, "Open file", "⌃⌘P").on_press(|s: &mut State| {
+                    s.narrow_more_open = false;
+                    s.open_panel(SidePanel::Files);
+                }))
+                .child(wrow("nm-review", &ic::REVIEW, "Review", "⌃⌘R").on_press(|s: &mut State| {
+                    s.narrow_more_open = false;
+                    s.open_panel(SidePanel::Review);
+                }))
+                .child(wrow("nm-workspaces", &ic::FOLDER, "Switch workspace", "⌘K").on_press(|s: &mut State| {
+                    s.narrow_more_open = false;
+                    s.open_picker();
+                }))
+                .child(wrow("nm-settings", &ic::SETTINGS_GEAR, "Settings", "").on_press(|s: &mut State| {
+                    s.narrow_more_open = false;
+                    s.tab = Tab::Settings;
+                }));
+            body = body.child(
+                el().key("narrow-more-scrim")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .on_press(|s: &mut State| s.narrow_more_open = false)
+                    .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.narrow_more_open = false),
+            );
+            body = body.child(sheet.absolute(12.0, 46.0));
         }
     }
 
