@@ -51,6 +51,14 @@ const DOCK_MAX_W: f32 = 720.0;
 const COMPOSER_RADIUS: f32 = 10.0;
 const TITLEBAR_H: f32 = 36.0;
 
+/// OpenCode `features/settings` pages exposed by Hermes Desk (real settings only).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Appearance,
+    Connection,
+    Workspace,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Chat,
@@ -799,6 +807,7 @@ fn spawn_term_session(
 
 struct State {
     tab: Tab,
+    settings_page: SettingsPage,
     dark_override: Option<bool>,
     sidebar_open: bool,
     picker_open: bool,
@@ -896,6 +905,7 @@ impl State {
         );
         Self {
             tab: Tab::Chat,
+            settings_page: SettingsPage::Appearance,
             dark_override: saved.dark_override,
             sidebar_open: true,
             picker_open: false,
@@ -3487,31 +3497,191 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )],
             );
 
-            let page = col()
-                .w_full()
-                .max_w(680.0)
-                .gap(24.0)
-                .py(28.0)
+            // OpenCode `features/settings/src/shell.rs`: a rail of pages beside the open page;
+            // the whole screen scrolls while the rail holds at its top. 1056 box centred with
+            // 24 pt gutters (256 pt rail, 728 pt page column); under 800 pt the rail collapses
+            // into a bar with Back and the current page's menu.
+            let [win_w_s, _] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+            let rail_space = if s.sidebar_open { 240.0 } else { 0.0 };
+            let compact = (win_w_s - rail_space - 48.0) < 800.0;
+
+            let nav_item = |key: &str, glyph: &'static Icon, label: &str, target: SettingsPage| {
+                let on = s.settings_page == target;
+                row()
+                    .key(key)
+                    .role("tab")
+                    .h(28.0)
+                    .px(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if on { pressed_bg } else { Color::TRANSPARENT })
+                    .hover(if on { Color::TRANSPARENT } else { hover_bg })
+                    .on_press(move |s: &mut State| s.settings_page = target)
+                    .child(icon(glyph, 16.0).color(if on { fg } else { muted }))
+                    .child(text(label).font(LABEL).color(if on { fg } else { muted }))
+            };
+            let back = row()
+                .key("settings-back")
+                .role("button")
+                .h(28.0)
+                .px(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .self_start()
+                .hover(hover_bg)
+                .on_press(|s: &mut State| s.tab = Tab::Chat)
+                .child(icon(&ic::ARROW_LEFT, 16.0).color(muted))
+                .child(text("Retour à l'application").font(LABEL).color(muted));
+
+            let (section_title, page_section) = match s.settings_page {
+                SettingsPage::Appearance => ("Apparence", settings_section("Apparence", fg, appearance_card)),
+                SettingsPage::Connection => ("Connexion", settings_section("Connexion", fg, conn_card)),
+                SettingsPage::Workspace => ("Espace de travail", settings_section("Espace de travail", fg, ws_card)),
+            };
+
+            // `pages/mod.rs`: header band, then the body 32 pt under it, 80 pt of room at the end.
+            let page_column = col()
+                .key("settings-content")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .max_w(728.0)
+                .px(4.0)
                 .child(
                     col()
+                        .key("settings-tab-header")
+                        .w_full()
                         .gap(4.0)
-                        .child(text("Settings").font(TITLE).color(fg))
+                        .pt(if compact { 12.0 } else { 48.0 })
+                        .pb(24.0)
+                        .child(text("Préférences").font(TITLE).color(fg))
                         .child(
-                            text("Configure your remote hub connection, local mounts and appearance.")
+                            text("Gérez les paramètres et préférences de l'application.")
                                 .font(LABEL_SM)
-                                .color(muted),
+                                .color(muted)
+                                .wrap(),
                         ),
                 )
-                .child(settings_section("Connection", fg, conn_card))
-                .child(settings_section("Local Workspace", fg, ws_card))
-                .child(settings_section("Appearance", fg, appearance_card));
+                .child(col().key("settings-tab-body").w_full().gap(32.0).pb(80.0).child(page_section));
+
+            let screen = if compact {
+                let menu = row()
+                    .key("settings-mobile-menu")
+                    .role("button")
+                    .h(28.0)
+                    .px(11.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(bg)
+                    .border(1.0, border)
+                    .hover(hover_bg)
+                    .child(text(section_title).font(LABEL).color(fg))
+                    .child(icon(&ic::CHEVRON_DOWN, 16.0).color(muted));
+                let cycle = |s: &mut State| {
+                    s.settings_page = match s.settings_page {
+                        SettingsPage::Appearance => SettingsPage::Connection,
+                        SettingsPage::Connection => SettingsPage::Workspace,
+                        SettingsPage::Workspace => SettingsPage::Appearance,
+                    };
+                };
+                col()
+                    .key("settings-page")
+                    .w_full()
+                    .h_full()
+                    .child(
+                        row()
+                            .key("settings-mobile-nav")
+                            .w_full()
+                            .px(8.0)
+                            .py(8.0)
+                            .center_y()
+                            .justify_between()
+                            .child(back.clone())
+                            .child(menu.on_press(cycle)),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .px(12.0)
+                            .child(page_column)
+                            .scroll(ScrollSpec { stick_bottom: false }),
+                    )
+            } else {
+                // `settings.css`: rail 240..256 interpolating over 800..1008, page column 28 pt
+                // past the rail and -4 into the end gutter so cards span Home's 720 column.
+                let t = ((win_w_s - 800.0) / (1008.0 - 800.0)).clamp(0.0, 1.0);
+                let rail_w = 240.0 + 16.0 * t;
+                let rail = col()
+                    .key("settings-sidebar")
+                    .w(rail_w)
+                    .pt(50.0)
+                    .pb(48.0)
+                    .pr(12.0)
+                    .sticky_top(0.0)
+                    .child(
+                        col()
+                            .key("settings-nav")
+                            .w_full()
+                            .gap(16.0)
+                            .child(back)
+                            .child(
+                                col()
+                                    .key("settings-nav-group-0")
+                                    .w_full()
+                                    .gap(4.0)
+                                    .child(nav_item(
+                                        "settings-nav-appearance",
+                                        &ic::APPEARANCE,
+                                        "Apparence",
+                                        SettingsPage::Appearance,
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .key("settings-nav-group-1")
+                                    .w_full()
+                                    .gap(4.0)
+                                    .child(nav_item(
+                                        "settings-nav-connection",
+                                        &ic::SERVER,
+                                        "Connexion",
+                                        SettingsPage::Connection,
+                                    ))
+                                    .child(nav_item(
+                                        "settings-nav-workspace",
+                                        &ic::FOLDER,
+                                        "Espace de travail",
+                                        SettingsPage::Workspace,
+                                    )),
+                            ),
+                    );
+                row()
+                    .key("settings-page")
+                    .w_full()
+                    .px(24.0)
+                    .justify_center()
+                    .items_start()
+                    .child(
+                        row()
+                            .w_full()
+                            .max_w(1008.0)
+                            .items_start()
+                            .child(rail)
+                            .child(page_column.ml(12.0 + 16.0 * t).mr(-4.0 * t)),
+                    )
+            };
 
             col()
+                .w_full()
                 .grow(1.0)
-                .h_full()
-                .items_center()
-                .px(28.0)
-                .child(page)
+                .shrink()
+                .min_h(0.0)
+                .child(screen)
                 .scroll(ScrollSpec { stick_bottom: false })
         }
     };
