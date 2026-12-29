@@ -57,6 +57,9 @@ enum Commands {
         read_only: bool,
         #[arg(long)]
         no_exec: bool,
+        /// Folder linked to this workspace (repeatable): read, write and exec allowed there too
+        #[arg(long = "folder")]
+        folders: Vec<PathBuf>,
         #[arg(short, long)]
         prompt: Option<String>,
         #[arg(short, long)]
@@ -99,7 +102,7 @@ async fn main() -> Result<()> {
                 hermes_key: hermes_key.unwrap_or(cfg.hermes_key),
                 hermes_db: hermes_db.or_else(|| cfg.hermes_db.map(PathBuf::from)),
                 echo_mode: echo,
-                names_file: None,
+                state_dir: None,
             };
             serve(&host, port, hub_cfg).await?;
         }
@@ -140,10 +143,16 @@ async fn main() -> Result<()> {
             name,
             read_only,
             no_exec,
+            folders,
             prompt,
             daemon,
         } => {
-            let executor = Executor::new(dir, read_only, no_exec)?;
+            let mut executor = Executor::new(dir, read_only, no_exec)?;
+            let linked: Vec<String> = folders
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            executor.set_extra_roots(&linked);
             let root_str = executor.root().to_string_lossy().to_string();
             let ws_name = name.unwrap_or_else(|| {
                 executor
@@ -163,6 +172,7 @@ async fn main() -> Result<()> {
                     host,
                     os: std::env::consts::OS.to_string(),
                     root: root_str,
+                    folders: executor.extra_roots(),
                     read_only,
                     no_exec,
                 })

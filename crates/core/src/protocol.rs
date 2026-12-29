@@ -8,6 +8,9 @@ pub struct WorkspaceInfo {
     pub host: String,
     pub os: String,
     pub root: String,
+    /// Folders tied to the workspace besides its root (T3 Code's trackedFolders).
+    #[serde(default)]
+    pub folders: Vec<String>,
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
@@ -24,6 +27,8 @@ pub struct RegisterRequest {
     pub host: String,
     pub os: String,
     pub root: String,
+    #[serde(default)]
+    pub folders: Vec<String>,
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]

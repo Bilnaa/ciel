@@ -352,6 +352,7 @@ enum UiEvent {
         max: u32,
     },
     RenameDone(Result<String, String>),
+    FoldersDone(Result<(), String>),
     MediaLoaded {
         path: String,
         state: MediaState,
@@ -1036,6 +1037,11 @@ struct State {
     rename_target: Option<String>,
     rename_input: TextEdit,
     rename_error: String,
+    folders_open: bool,
+    folders_target: Option<String>,
+    folders_input: TextEdit,
+    folders_error: String,
+    folders_draft: Vec<String>,
     server_input: TextEdit,
     token_input: TextEdit,
     mount_input: TextEdit,
@@ -1170,6 +1176,11 @@ impl State {
             rename_target: None,
             rename_input: TextEdit::new(""),
             rename_error: String::new(),
+            folders_open: false,
+            folders_target: None,
+            folders_input: TextEdit::new(""),
+            folders_error: String::new(),
+            folders_draft: Vec::new(),
             server_input: TextEdit::new(&cfg.server_url),
             token_input: TextEdit::new(&cfg.token),
             mount_input: TextEdit::new("."),
@@ -1263,6 +1274,7 @@ impl State {
                 root: ws.root.clone(),
                 read_only: ws.read_only,
                 no_exec: ws.no_exec,
+                folders: Vec::new(),
             };
             self.start_mount(req, executor);
         }
@@ -1828,6 +1840,21 @@ impl State {
             }
             return true;
         }
+        if self.folders_open {
+            match &ev.key {
+                Key::Escape => {
+                    self.folders_open = false;
+                    self.folders_target = None;
+                    self.folders_error.clear();
+                }
+                Key::Enter => {
+                    let p = self.folders_input.text.clone();
+                    self.add_linked_folder(&p);
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.new_ws_open {
             match &ev.key {
                 Key::Escape => {
@@ -2004,6 +2031,69 @@ impl State {
         self.refresh_workspaces();
     }
 
+    /// Push the edited list of linked folders to the hub, which hands it to the workspace's
+    /// mount on its next heartbeat.
+    fn save_linked_folders(&mut self) {
+        let Some(id) = self.folders_target.clone() else {
+            return;
+        };
+        let list = self.folders_draft.clone();
+        let Some(client) = self.client() else {
+            self.status = "Missing server URL".to_string();
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .set_workspace_folders(&id, &list)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::FoldersDone(res));
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+        self.refresh_workspaces();
+    }
+
+    fn add_linked_folder(&mut self, raw: &str) {
+        let p = raw.trim().trim_end_matches('/').to_string();
+        if p.is_empty() {
+            return;
+        }
+        if !p.starts_with('/') {
+            self.folders_error = "Enter an absolute folder path".to_string();
+            return;
+        }
+        let root = self
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.folders_target.as_ref())
+            .map(|w| w.root.trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        if p == root || root.starts_with(&format!("{p}/")) {
+            self.folders_error = "That folder is already inside the workspace root".to_string();
+            return;
+        }
+        if self.folders_draft.contains(&p) {
+            self.folders_error = "Already linked".to_string();
+            return;
+        }
+        self.folders_draft.push(p);
+        self.folders_error.clear();
+        self.folders_input = TextEdit::new("");
+        self.save_linked_folders();
+    }
+
+    fn remove_linked_folder(&mut self, path: &str) {
+        self.folders_draft.retain(|f| f != path);
+        self.folders_error.clear();
+        self.save_linked_folders();
+    }
+
     /// Create a workspace from any folder path on this machine: the path is resolved (`~`
     /// expanded, symlinks canonicalised), checked to be a directory, then registered with the
     /// hub and served by a mount loop exactly like `hermes-desk connect <dir>`.
@@ -2060,6 +2150,7 @@ impl State {
             root: executor.root().to_string_lossy().to_string(),
             read_only: false,
             no_exec: false,
+            folders: Vec::new(),
         };
         self.start_mount(req, executor);
     }
@@ -2415,6 +2506,10 @@ impl State {
                 }
                 UiEvent::RenameDone(Err(e)) => {
                     self.status = format!("Rename failed: {e}");
+                }
+                UiEvent::FoldersDone(Ok(())) => {}
+                UiEvent::FoldersDone(Err(e)) => {
+                    self.folders_error = format!("Hub error: {e}");
                 }
                 UiEvent::Mounted(Ok(ws)) => {
                     self.mounted_id = Some(ws.id.clone());
@@ -3906,6 +4001,292 @@ fn rename_workspace_modal(
                     s.rename_open = false;
                     s.rename_target = None;
                     s.rename_error.clear();
+                }),
+        )
+        .child(modal.absolute(dlg_x, dlg_y))
+}
+
+/// Linked folders dialog (T3 Code's trackedFolders): extra folders the workspace's agent
+/// may read, write and run in besides the workspace root. Each change is sent to the hub
+/// right away; the mount picks it up on its next heartbeat.
+#[allow(clippy::too_many_arguments)]
+fn linked_folders_modal(
+    s: &State,
+    dark: bool,
+    bg: Color,
+    surface: Color,
+    border: Color,
+    fg: Color,
+    muted: Color,
+    hover_bg: Color,
+    pressed_bg: Color,
+) -> El {
+    let [win_w, win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+    let dlg_w = (win_w - 32.0).clamp(0.0, 460.0);
+    let dlg_x = (win_w - dlg_w) / 2.0;
+
+    let done = el()
+        .key("folders-ws-done")
+        .role("button")
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(14.0)
+        .center()
+        .radius(6.0)
+        .fill(fg)
+        .hover(fg.alpha(0.88))
+        .press(fg.alpha(0.78))
+        .on_press(|s: &mut State| {
+            s.folders_open = false;
+            s.folders_target = None;
+            s.folders_error.clear();
+        })
+        .child(text("Done").font(LABEL_SM).color(bg));
+
+    let mut body = col()
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .gap(10.0)
+        .child(text("Linked folders").font(TITLE).color(fg))
+        .child(
+            text("Folders besides the workspace root that the agent may read, write and run in.")
+                .font(LABEL_SM)
+                .color(muted)
+                .wrap(),
+        );
+
+    // Current list: one row per linked folder, with a remove button.
+    let mut list = col().key("folders-ws-list").w_full().gap(2.0);
+    if s.folders_draft.is_empty() {
+        list = list.child(
+            row()
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .center_y()
+                .child(text("No linked folders yet").font(LABEL_SM).color(muted)),
+        );
+    }
+    for (i, path) in s.folders_draft.iter().enumerate() {
+        let target = path.clone();
+        list = list.child(
+            row()
+                .key(format!("folders-ws-item-{i}"))
+                .w_full()
+                .min_h(28.0)
+                .px(8.0)
+                .py(3.0)
+                .gap(8.0)
+                .center_y()
+                .radius(5.0)
+                .hover(hover_bg)
+                .child(icon(&ic::FOLDER, 14.0).color(muted))
+                .child(
+                    text(path.clone())
+                        .font(LABEL)
+                        .color(fg)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key(format!("folders-ws-remove-{i}"))
+                        .role("button")
+                        .cursor(Cursor::Pointer)
+                        .w(22.0)
+                        .h(22.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(pressed_bg)
+                        .press(pressed_bg)
+                        .on_press(move |s: &mut State| s.remove_linked_folder(&target))
+                        .child(icon(&ic::CLOSE_SMALL, 11.0).color(muted)),
+                ),
+        );
+    }
+    body = body.child(list);
+
+    // Folder picker: the typed path lists its subdirectories (a click walks into one), the
+    // Add button links the path shown in the field.
+    body = body.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                row()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .h(34.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(bg)
+                    .border(1.0, border)
+                    .clip_x()
+                    .child(
+                        text_input(&s.folders_input, BODY)
+                            .key("folders-ws-path")
+                            .single_line()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .placeholder("/Users/you/dev/other-repo", muted)
+                            .color(fg)
+                            .on_edit(|s: &mut State| &mut s.folders_input)
+                            .on_submit(|s: &mut State, _| {
+                                let p = s.folders_input.text.clone();
+                                s.add_linked_folder(&p);
+                            }),
+                    ),
+            )
+            .child(
+                el().key("folders-ws-add")
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .h(34.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .center()
+                    .radius(7.0)
+                    .fill(bg)
+                    .border(1.0, border)
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .on_press(|s: &mut State| {
+                        let p = s.folders_input.text.clone();
+                        s.add_linked_folder(&p);
+                    })
+                    .child(icon(&ic::PLUS, 12.0).color(fg))
+                    .child(text("Add").font(LABEL_SM).color(fg)),
+            ),
+    );
+
+    if let Some(browse) = dir_browse(&s.folders_input.text) {
+        let mut pick = col().key("folders-ws-browse").w_full().gap(1.0);
+        let caption = if browse.filter.is_empty() {
+            format!("Directories in {}", browse.dir_text)
+        } else {
+            format!(
+                "Directories in {} matching \"{}\"",
+                browse.dir_text, browse.filter
+            )
+        };
+        pick = pick.child(
+            row()
+                .w_full()
+                .h(22.0)
+                .px(8.0)
+                .center_y()
+                .child(text(caption).font(BADGE).color(muted)),
+        );
+        if let Some(parent) = browse.parent_text.clone() {
+            pick = pick.child(
+                el().key("folders-ws-up")
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .on_press(move |s: &mut State| {
+                        set_path_field(&mut s.folders_input, &parent);
+                        s.folders_error.clear();
+                    })
+                    .child(icon(&ic::ARROW_LEFT, 13.0).color(muted))
+                    .child(text("..").font(LABEL).color(fg)),
+            );
+        }
+        if browse.entries.is_empty() {
+            pick = pick.child(
+                row()
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .center_y()
+                    .child(text("No subdirectories").font(LABEL_SM).color(muted)),
+            );
+        }
+        for (i, name) in browse.entries.iter().enumerate() {
+            let next = format!("{}{}/", browse.dir_text, name);
+            pick = pick.child(
+                el().key(format!("folders-ws-dir-{i}"))
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .on_press(move |s: &mut State| {
+                        set_path_field(&mut s.folders_input, &next);
+                        s.folders_error.clear();
+                    })
+                    .child(icon(&ic::FOLDER, 14.0).color(muted))
+                    .child(text(name.clone()).font(LABEL).color(fg)),
+            );
+        }
+        body = body.child(
+            pick.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .w_full()
+            .max_h(190.0)
+            .clip_soft(6.0)
+            .scroll_edge_fade(14.0),
+        );
+    }
+    if !s.folders_error.is_empty() {
+        body = body.child(
+            text(s.folders_error.clone())
+                .font(LABEL_SM)
+                .color(Color::srgb_u8(239, 68, 68))
+                .wrap(),
+        );
+    }
+    body = body.child(row().w_full().gap(8.0).justify_end().center_y().child(done));
+
+    let modal = col()
+        .key("linked-folders-modal")
+        .w(dlg_w)
+        .radius(12.0)
+        .fill(surface)
+        .border(1.0, border)
+        .clip_soft(12.0)
+        .box_shadow(Shadow {
+            y: 16.0,
+            blur: 40.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(if dark { 0.55 } else { 0.22 }),
+            ..Shadow::default()
+        })
+        .child(body);
+    let dlg_y = ((win_h * 0.24).max(0.0)).min((win_h - 220.0).max(0.0));
+
+    el().key("linked-folders-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key("linked-folders-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(if dark { 0.48 } else { 0.28 }))
+                .on_press(|s: &mut State| {
+                    s.folders_open = false;
+                    s.folders_target = None;
+                    s.folders_error.clear();
                 }),
         )
         .child(modal.absolute(dlg_x, dlg_y))
@@ -6355,6 +6736,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             pressed_bg,
         ));
     }
+    if s.folders_open {
+        layered = layered.child(linked_folders_modal(
+            s,
+            dark,
+            bg,
+            surface_raised,
+            border,
+            fg,
+            muted,
+            hover_bg,
+            pressed_bg,
+        ));
+    }
     if let Some((mx, my, target)) = s.context_menu.clone() {
         let ctx_row = |key: &str, glyph: &'static Icon, label: &str, hint: &str| {
             row()
@@ -6608,6 +7002,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let wid2 = ws_id.clone();
                 let wid3 = ws_id.clone();
                 let wid4 = ws_id.clone();
+                let wid5 = ws_id.clone();
+                let cur_folders = s
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == ws_id)
+                    .map(|w| w.folders.clone())
+                    .unwrap_or_default();
                 let cur_name = s
                     .workspaces
                     .iter()
@@ -6625,6 +7026,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.rename_input.set_caret(end);
                                 s.rename_error.clear();
                                 s.rename_open = true;
+                            },
+                        ),
+                    )
+                    .child(
+                        ctx_row("cm-ws-folders", &ic::FOLDER, "Linked folders...", "").on_press(
+                            move |s: &mut State| {
+                                s.context_menu = None;
+                                s.folders_target = Some(wid5.clone());
+                                s.folders_draft = cur_folders.clone();
+                                s.folders_input = TextEdit::new("");
+                                s.folders_error.clear();
+                                s.folders_open = true;
                             },
                         ),
                     )
@@ -6887,6 +7300,7 @@ fn main() {
                 host: "workstation".to_string(),
                 os: "macos".to_string(),
                 root: "./mobile".to_string(),
+                folders: Vec::new(),
                 read_only: false,
                 no_exec: false,
                 last_seen: 0.0,
@@ -6937,6 +7351,7 @@ fn main() {
                 host: "Mac".to_string(),
                 os: "macos".to_string(),
                 root: "/Users/you/mobile".to_string(),
+                folders: Vec::new(),
                 read_only: false,
                 no_exec: false,
                 last_seen: 0.0,
@@ -6993,6 +7408,7 @@ fn main() {
                 host: "workstation".to_string(),
                 os: "macos".to_string(),
                 root: "./mobile".to_string(),
+                folders: Vec::new(),
                 read_only: false,
                 no_exec: false,
                 last_seen: 0.0,
@@ -7040,6 +7456,7 @@ fn main() {
                     host: "MacBook Pro".to_string(),
                     os: "macos".to_string(),
                     root: "/Users/you/dev/project".to_string(),
+                    folders: Vec::new(),
                     read_only: false,
                     no_exec: false,
                     last_seen: 0.0,
@@ -7050,6 +7467,7 @@ fn main() {
                     host: "WSL".to_string(),
                     os: "linux".to_string(),
                     root: "/home/someone/dev/project".to_string(),
+                    folders: Vec::new(),
                     read_only: false,
                     no_exec: false,
                     last_seen: 0.0,
@@ -7060,6 +7478,7 @@ fn main() {
                     host: "MacBook Pro".to_string(),
                     os: "macos".to_string(),
                     root: "/Users/you/dev/hermes-desk".to_string(),
+                    folders: Vec::new(),
                     read_only: false,
                     no_exec: false,
                     last_seen: 0.0,

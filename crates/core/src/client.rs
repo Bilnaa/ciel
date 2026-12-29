@@ -86,6 +86,22 @@ impl HubClient {
         Ok(())
     }
 
+    pub async fn set_workspace_folders(&self, ws_id: &str, folders: &[String]) -> Result<()> {
+        let resp = self
+            .auth(
+                self.http
+                    .put(format!("{}/workspaces/{}/folders", self.base_url, ws_id)),
+            )
+            .json(&json!({"folders": folders}))
+            .send()
+            .await?;
+        let v: Value = resp.json().await?;
+        if v["ok"].as_bool() != Some(true) {
+            return Err(anyhow!("set folders failed: {v}"));
+        }
+        Ok(())
+    }
+
     pub async fn unregister(&self, ws_id: &str) -> Result<()> {
         let _ = self
             .auth(
@@ -124,12 +140,26 @@ impl HubClient {
     }
 
     /// Tells the hub this mount is still alive; called while a tool call is running.
-    pub async fn heartbeat(&self, ws_id: &str) -> Result<()> {
-        self.auth(self.http.post(format!("{}/agent/heartbeat", self.base_url)))
+    /// Heartbeat; the reply carries the workspace's linked folders (the hub owns that
+    /// list, so an edit from the app reaches the mount without restarting it).
+    pub async fn heartbeat(&self, ws_id: &str) -> Result<Vec<String>> {
+        let resp = self
+            .auth(self.http.post(format!("{}/agent/heartbeat", self.base_url)))
             .json(&json!({"id": ws_id}))
             .send()
             .await?;
-        Ok(())
+        let v: Value = resp.json().await?;
+        if v["ok"].as_bool() != Some(true) {
+            return Err(anyhow!("heartbeat failed: {v}"));
+        }
+        Ok(v["folders"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| f.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     pub async fn call_workspace(&self, ws_id: &str, req: &CallRequest) -> Result<Value> {
@@ -299,6 +329,7 @@ fn register_request_for(ws_id: &str, executor: &Executor, name: &str) -> Registe
     RegisterRequest {
         id: Some(ws_id.to_string()),
         name: name.to_string(),
+        folders: executor.extra_roots(),
         host: host_name(),
         os: std::env::consts::OS.to_string(),
         root: root.to_string_lossy().to_string(),
@@ -314,12 +345,16 @@ pub async fn run_mount_loop(
     name: String,
     mut stop: watch::Receiver<bool>,
 ) {
+    let mut executor = executor;
+    // Linked-folder edits made from the app arrive on the heartbeat reply.
+    let (folders_tx, mut folders_rx) = watch::channel::<Vec<String>>(executor.extra_roots());
     // Heartbeat task: a long `remote_exec` blocks the poll, not the process; without this
     // the hub would consider the mount dead after STALE_SECS and drop it.
     let beat = {
         let client = client.clone();
         let ws_id = ws_id.clone();
         let mut stop = stop.clone();
+        let folders_tx = folders_tx.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -329,13 +364,21 @@ pub async fn run_mount_loop(
                 if *stop.borrow() {
                     break;
                 }
-                let _ = client.heartbeat(&ws_id).await;
+                if let Ok(folders) = client.heartbeat(&ws_id).await {
+                    if folders != *folders_tx.borrow() {
+                        let _ = folders_tx.send(folders);
+                    }
+                }
             }
         })
     };
     loop {
         if *stop.borrow() {
             break;
+        }
+        if folders_rx.has_changed().unwrap_or(false) {
+            let list = folders_rx.borrow_and_update().clone();
+            executor.set_extra_roots(&list);
         }
         let polled = tokio::select! {
             _ = stop.changed() => break,

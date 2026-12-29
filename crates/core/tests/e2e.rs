@@ -15,7 +15,7 @@ async fn test_hub_mount_call_and_sse_chat() {
         hermes_key: String::new(),
         hermes_db: None,
         echo_mode: true,
-        names_file: None,
+        state_dir: None,
     };
     let state = HubState::new(cfg);
     let app = router(state);
@@ -39,6 +39,7 @@ async fn test_hub_mount_call_and_sse_chat() {
             root: dir.to_string_lossy().to_string(),
             read_only: false,
             no_exec: false,
+            folders: Vec::new(),
         })
         .await
         .unwrap();
@@ -119,7 +120,7 @@ async fn test_chat_round_resumes_after_drop() {
         hermes_key: String::new(),
         hermes_db: None,
         echo_mode: true,
-        names_file: None,
+        state_dir: None,
     };
     let app = router(HubState::new(cfg));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -207,7 +208,7 @@ async fn test_mount_loop_re_registers_after_hub_restart() {
         hermes_key: String::new(),
         hermes_db: None,
         echo_mode: true,
-        names_file: None,
+        state_dir: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -230,6 +231,7 @@ async fn test_mount_loop_re_registers_after_hub_restart() {
             root: dir.to_string_lossy().to_string(),
             read_only: false,
             no_exec: false,
+            folders: Vec::new(),
         })
         .await
         .unwrap();
@@ -390,14 +392,16 @@ async fn test_client_resumes_chat_stream_after_drop() {
 /// project title).
 #[tokio::test]
 async fn test_workspace_rename_wins_over_register_and_persists() {
-    let names = std::env::temp_dir().join(format!("hd-names-{}.json", uuid::Uuid::new_v4()));
+    let state_dir = std::env::temp_dir().join(format!("hd-state-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let names = state_dir.join("workspace-names.json");
     let cfg = HubConfig {
         token: "test-secret".to_string(),
         hermes_url: "http://127.0.0.1:1/unused".to_string(),
         hermes_key: String::new(),
         hermes_db: None,
         echo_mode: true,
-        names_file: Some(names.clone()),
+        state_dir: Some(state_dir.clone()),
     };
     let state = HubState::new(cfg);
     let app = router(state);
@@ -416,6 +420,7 @@ async fn test_workspace_rename_wins_over_register_and_persists() {
         root: "/Users/x/dev".to_string(),
         read_only: false,
         no_exec: false,
+        folders: Vec::new(),
     };
     client.register(&reg).await.unwrap();
     assert_eq!(client.list_workspaces().await.unwrap()[0].name, "dev");
@@ -440,4 +445,81 @@ async fn test_workspace_rename_wins_over_register_and_persists() {
     let saved = std::fs::read_to_string(&names).unwrap();
     assert!(saved.contains("Projet principal"));
     std::fs::remove_file(&names).ok();
+}
+
+/// Linked folders (T3 Code's trackedFolders) are set from the app on the hub, reach the
+/// mount through the heartbeat, and win over whatever the mount re-registers.
+#[tokio::test]
+async fn test_linked_folders_reach_the_mount() {
+    let state_dir = std::env::temp_dir().join(format!("hd-state-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cfg = HubConfig {
+        token: "test-secret".to_string(),
+        hermes_url: "http://127.0.0.1:1/unused".to_string(),
+        hermes_key: String::new(),
+        hermes_db: None,
+        echo_mode: true,
+        state_dir: Some(state_dir.clone()),
+    };
+    let state = HubState::new(cfg);
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = HubClient::new(format!("http://{addr}"), "test-secret");
+    let reg = RegisterRequest {
+        id: Some("mac-dev".to_string()),
+        name: "dev".to_string(),
+        host: "mac".to_string(),
+        os: "macos".to_string(),
+        root: "/Users/x/dev".to_string(),
+        folders: vec!["/Users/x/dev/shared".to_string()],
+        read_only: false,
+        no_exec: false,
+    };
+    client.register(&reg).await.unwrap();
+    assert_eq!(
+        client.list_workspaces().await.unwrap()[0].folders,
+        vec!["/Users/x/dev/shared".to_string()]
+    );
+    assert_eq!(
+        client.heartbeat("mac-dev").await.unwrap(),
+        vec!["/Users/x/dev/shared".to_string()]
+    );
+
+    // Edit from the app: the mount learns about it on its next heartbeat.
+    client
+        .set_workspace_folders("mac-dev", &["/Users/x/dev/Mejiro".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        client.heartbeat("mac-dev").await.unwrap(),
+        vec!["/Users/x/dev/Mejiro".to_string()]
+    );
+    // The root is never listed twice, and relative paths are refused.
+    assert!(client
+        .set_workspace_folders("mac-dev", &["relative/path".to_string()])
+        .await
+        .is_err());
+    client
+        .set_workspace_folders("mac-dev", &["/Users/x/dev/".to_string()])
+        .await
+        .unwrap();
+    assert!(client.heartbeat("mac-dev").await.unwrap().is_empty());
+
+    // Re-registration (mount restart) does not bring the old list back.
+    client.register(&reg).await.unwrap();
+    assert!(client.heartbeat("mac-dev").await.unwrap().is_empty());
+
+    // And a hub restarted on the same state dir keeps the chosen list.
+    client
+        .set_workspace_folders("mac-dev", &["/Users/x/dev/Mejiro".to_string()])
+        .await
+        .unwrap();
+    let saved = std::fs::read_to_string(state_dir.join("workspace-folders.json")).unwrap();
+    assert!(saved.contains("Mejiro"));
+    std::fs::remove_dir_all(&state_dir).ok();
 }

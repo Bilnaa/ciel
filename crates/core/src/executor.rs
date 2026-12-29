@@ -10,6 +10,9 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone)]
 pub struct Executor {
     root: PathBuf,
+    /// Extra folders the workspace is allowed to touch, besides its root (T3 Code's
+    /// trackedFolders). Absolute paths only.
+    extra_roots: Vec<PathBuf>,
     read_only: bool,
     no_exec: bool,
 }
@@ -19,9 +22,30 @@ impl Executor {
         let canonical = std::fs::canonicalize(&root)?;
         Ok(Self {
             root: canonical,
+            extra_roots: Vec::new(),
             read_only,
             no_exec,
         })
+    }
+
+    /// Replace the linked folders. Paths that do not exist (or live inside the root) are
+    /// ignored; the caller may pass whatever the hub/stored state says.
+    pub fn set_extra_roots(&mut self, folders: &[String]) {
+        self.extra_roots = folders
+            .iter()
+            .filter_map(|f| std::fs::canonicalize(f).ok())
+            .filter(|p| *p != self.root && !p.starts_with(&self.root))
+            .collect();
+        self.extra_roots.sort();
+        self.extra_roots.dedup();
+    }
+
+    /// The linked folders, as absolute paths.
+    pub fn extra_roots(&self) -> Vec<String> {
+        self.extra_roots
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -39,7 +63,7 @@ impl Executor {
     pub fn safe_path(&self, rel: &str) -> Result<PathBuf> {
         let req = Path::new(rel);
         if req.is_absolute() {
-            bail!("absolute paths are not allowed: {rel}");
+            return self.resolve_linked(req);
         }
         let mut candidate = self.root.clone();
         for comp in req.components() {
@@ -65,6 +89,43 @@ impl Executor {
             bail!("path escapes workspace root: {rel}");
         }
         Ok(candidate)
+    }
+
+    /// An absolute path is accepted only when it resolves inside the workspace root or one
+    /// of its linked folders (symlinks followed). A path that does not exist yet (a file
+    /// about to be written) is checked through its parent directory.
+    fn resolve_linked(&self, req: &Path) -> Result<PathBuf> {
+        if let Ok(canon) = std::fs::canonicalize(req) {
+            return self.ensure_tracked(canon, req);
+        }
+        let parent = req
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow!("invalid path: {}", req.display()))?;
+        let canon_parent = std::fs::canonicalize(parent).map_err(|_| {
+            anyhow!(
+                "path outside the workspace and its linked folders: {}",
+                req.display()
+            )
+        })?;
+        self.ensure_tracked(canon_parent.clone(), req)?;
+        let name = req
+            .file_name()
+            .ok_or_else(|| anyhow!("invalid path: {}", req.display()))?;
+        Ok(canon_parent.join(name))
+    }
+
+    fn ensure_tracked(&self, canon: PathBuf, original: &Path) -> Result<PathBuf> {
+        let inside =
+            canon.starts_with(&self.root) || self.extra_roots.iter().any(|r| canon.starts_with(r));
+        if inside {
+            Ok(canon)
+        } else {
+            bail!(
+                "path outside the workspace and its linked folders: {}",
+                original.display()
+            )
+        }
     }
 
     pub async fn execute(&self, op: &str, args: &Value) -> Result<Value> {
@@ -372,5 +433,79 @@ mod tests {
         assert!(out["stdout"].as_str().unwrap().contains("ok"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+    /// A linked folder (T3's trackedFolders) is reachable by absolute path; everything
+    /// else stays off-limits.
+    #[tokio::test]
+    async fn test_linked_folder_access() {
+        let base = std::env::temp_dir().join(format!("hd-linked-{}", uuid::Uuid::new_v4()));
+        let root = base.join("root");
+        let linked = base.join("linked");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(linked.join("notes.md"), "linked content\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "nope\n").unwrap();
+
+        let mut exec = Executor::new(root.clone(), false, false).unwrap();
+        // Before linking, the absolute path is refused.
+        assert!(exec
+            .execute(
+                "read",
+                &json!({"path": linked.join("notes.md").to_string_lossy()})
+            )
+            .await
+            .is_err());
+
+        exec.set_extra_roots(&[linked.to_string_lossy().to_string()]);
+
+        let read = exec
+            .execute(
+                "read",
+                &json!({"path": linked.join("notes.md").to_string_lossy()}),
+            )
+            .await
+            .unwrap();
+        assert!(read["content"].as_str().unwrap().contains("linked content"));
+
+        // Writing a new file and running inside the linked folder work too.
+        exec.execute(
+            "write",
+            &json!({"path": linked.join("new.txt").to_string_lossy(), "content": "ok\n"}),
+        )
+        .await
+        .unwrap();
+        let out = exec
+            .execute(
+                "exec",
+                &json!({"command": "cat new.txt", "cwd": linked.to_string_lossy()}),
+            )
+            .await
+            .unwrap();
+        assert!(out["stdout"].as_str().unwrap().contains("ok"));
+
+        // Outside stays refused, and the root still works relatively.
+        assert!(exec
+            .execute(
+                "read",
+                &json!({"path": outside.join("secret.txt").to_string_lossy()}),
+            )
+            .await
+            .is_err());
+        assert!(exec
+            .execute("read", &json!({"path": "../outside/secret.txt"}))
+            .await
+            .is_err());
+        exec.execute("write", &json!({"path": "in-root.txt", "content": "x"}))
+            .await
+            .unwrap();
+
+        // A folder that does not exist is silently ignored.
+        let mut exec2 = Executor::new(root.clone(), false, false).unwrap();
+        exec2.set_extra_roots(&[base.join("ghost").to_string_lossy().to_string()]);
+        assert!(exec2.extra_roots().is_empty());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -31,8 +31,9 @@ pub struct HubConfig {
     pub hermes_key: String,
     pub hermes_db: Option<PathBuf>,
     pub echo_mode: bool,
-    /// Where user-chosen workspace names live; `None` = next to config.toml.
-    pub names_file: Option<PathBuf>,
+    /// Where the hub keeps user state (workspace names, linked folders); `None` = next
+    /// to config.toml.
+    pub state_dir: Option<PathBuf>,
 }
 
 struct WorkspaceEntry {
@@ -143,6 +144,10 @@ pub struct HubState {
     /// loop sends on every re-registration and survive a hub restart (file-backed).
     names: Mutex<HashMap<String, String>>,
     names_file: PathBuf,
+    /// Folders tied to a workspace besides its root (T3 Code's trackedFolders), keyed by
+    /// workspace id, file-backed for the same reasons as `names`.
+    folders: Mutex<HashMap<String, Vec<String>>>,
+    folders_file: PathBuf,
     sessions: Mutex<HashMap<String, String>>,
     chats: Mutex<HashMap<String, Arc<ChatRun>>>,
     http: reqwest::Client,
@@ -164,14 +169,23 @@ fn prune_stale(map: &mut HashMap<String, WorkspaceEntry>) {
     map.retain(|_, e| now - e.info.last_seen <= STALE_SECS);
 }
 
-fn default_names_file() -> PathBuf {
-    crate::config::Config::path().with_file_name("workspace-names.json")
+fn default_state_dir() -> PathBuf {
+    crate::config::Config::path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default()
 }
 
 impl HubState {
     pub fn new(cfg: HubConfig) -> Arc<Self> {
-        let names_file = cfg.names_file.clone().unwrap_or_else(default_names_file);
+        let state_dir = cfg.state_dir.clone().unwrap_or_else(default_state_dir);
+        let names_file = state_dir.join("workspace-names.json");
+        let folders_file = state_dir.join("workspace-folders.json");
         let names: HashMap<String, String> = std::fs::read_to_string(&names_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let folders: HashMap<String, Vec<String>> = std::fs::read_to_string(&folders_file)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
@@ -180,6 +194,8 @@ impl HubState {
             workspaces: Mutex::new(HashMap::new()),
             names: Mutex::new(names),
             names_file,
+            folders: Mutex::new(folders),
+            folders_file,
             sessions: Mutex::new(HashMap::new()),
             chats: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
@@ -208,6 +224,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/workspaces", get(list_workspaces))
         .route("/workspaces/{id}/call", post(call_workspace))
         .route("/workspaces/{id}/name", put(rename_workspace))
+        .route("/workspaces/{id}/folders", put(set_workspace_folders))
         .route("/agent/register", post(agent_register))
         .route("/agent/unregister", post(agent_unregister))
         .route("/agent/poll", get(agent_poll))
@@ -307,6 +324,69 @@ async fn rename_workspace(
     Json(json!({"ok": true, "name": name})).into_response()
 }
 
+#[derive(Deserialize)]
+struct FoldersReq {
+    folders: Vec<String>,
+}
+
+/// Link folders to a workspace (T3 Code's trackedFolders). The mount's executor is told on
+/// its next heartbeat, so the agent may then read, write and run inside them too.
+async fn set_workspace_folders(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<FoldersReq>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let root = {
+        let map = state.workspaces.lock().await;
+        map.get(&id).map(|e| e.info.root.clone())
+    };
+    let mut folders: Vec<String> = Vec::new();
+    for raw in req.folders {
+        let f = raw.trim().trim_end_matches(['/', '\\']).to_string();
+        if f.is_empty() || !std::path::Path::new(&f).is_absolute() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": format!("not an absolute folder: {raw}")})),
+            )
+                .into_response();
+        }
+        if root.as_deref() == Some(f.as_str()) || folders.contains(&f) {
+            continue;
+        }
+        folders.push(f);
+        if folders.len() >= 32 {
+            break;
+        }
+    }
+    {
+        let mut stored = state.folders.lock().await;
+        // Kept even when empty: "no linked folder" is a choice the user made, and it must
+        // win over the folders a mount declares when it restarts.
+        stored.insert(id.clone(), folders.clone());
+        if let Ok(raw) = serde_json::to_string_pretty(&*stored) {
+            if let Some(parent) = state.folders_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(&state.folders_file, raw) {
+                eprintln!("hermes-desk: could not save workspace folders: {e}");
+            }
+        }
+    }
+    let mut map = state.workspaces.lock().await;
+    if let Some(entry) = map.get_mut(&id) {
+        entry.info.folders = folders.clone();
+    }
+    Json(json!({"ok": true, "folders": folders})).into_response()
+}
+
 async fn agent_register(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -330,6 +410,7 @@ async fn agent_register(
         host: req.host,
         os: req.os,
         root: req.root,
+        folders: req.folders,
         read_only: req.read_only,
         no_exec: req.no_exec,
         last_seen: now_secs(),
@@ -338,6 +419,12 @@ async fn agent_register(
         let names = state.names.lock().await;
         if let Some(custom) = names.get(&ws_id) {
             info.name = custom.clone();
+        }
+    }
+    {
+        let folders = state.folders.lock().await;
+        if let Some(list) = folders.get(&ws_id) {
+            info.folders = list.clone();
         }
     }
     let mut map = state.workspaces.lock().await;
@@ -397,7 +484,8 @@ async fn agent_heartbeat(
     match map.get_mut(&req.id) {
         Some(ws) => {
             ws.info.last_seen = now_secs();
-            Json(json!({"ok": true})).into_response()
+            // The agent picks up linked-folder edits from here (see run_mount_loop).
+            Json(json!({"ok": true, "folders": ws.info.folders})).into_response()
         }
         None => (
             StatusCode::NOT_FOUND,
@@ -1110,6 +1198,7 @@ mod tests {
                 host: "test".to_string(),
                 os: "linux".to_string(),
                 root: "/tmp".to_string(),
+                folders: Vec::new(),
                 read_only: false,
                 no_exec: false,
                 last_seen,
