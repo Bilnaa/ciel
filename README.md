@@ -131,6 +131,12 @@ cargo test --workspace
 
 `.github/workflows/check.yml` replays them on every pull request and on `main` (Ubuntu 24.04, Cargo cache and `libghostty-vt` cache). `rust-toolchain.toml` pins the repository's Rust version.
 
+## Credits
+
+The interface follows [OpenCode](https://github.com/anomalyco/opencode) and is built on
+[Rune](https://github.com/anomalyco/rune); the terminal keeps OpenCode's Ghostty-based VT core.
+Third-party licences are in [`NOTICE.md`](NOTICE.md).
+
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
