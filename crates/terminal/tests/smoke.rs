@@ -37,4 +37,12 @@ fn scrollback_and_selection() {
     let snap = core.snapshot();
     let selected = snap.screen_rows[8].cells.iter().filter(|c| c.selected).count();
     assert!((4..=5).contains(&selected), "selected cells: {selected}");
+
+    // New output must not yank a scrolled-up viewport back to the bottom.
+    core.scroll(hermes_desk_terminal::ScrollOp::Delta(-50));
+    core.feed(b"more output\r\n");
+    let after = screen(&mut core);
+    assert!(!after.contains("more output"), "viewport jumped: {after}");
+    core.scroll(hermes_desk_terminal::ScrollOp::Bottom);
+    assert!(screen(&mut core).contains("more output"));
 }

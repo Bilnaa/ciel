@@ -328,6 +328,33 @@ fn term_char_to_ghostty_key(ch: char) -> (hermes_desk_terminal::GhosttyKey, u32)
     (gk, base as u32)
 }
 
+/// What a paste does, ported from OpenCode `features/terminal-surface/src/paste.rs`
+/// (`judge` / `without_last_break`): sent straight, or held for a confirmation when the program
+/// did not ask for bracketed paste and the text would run several commands.
+enum TermPaste {
+    Send(String),
+    Ask,
+}
+
+fn term_paste_judge(text: &str, bracketed: bool) -> TermPaste {
+    if text.contains("\x1b[201~") {
+        return TermPaste::Ask;
+    }
+    if bracketed {
+        return TermPaste::Send(text.to_owned());
+    }
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\n', '\r']))
+        .unwrap_or(text);
+    let runs = body.contains(['\n', '\r']) || body.chars().any(|c| c.is_control() && c != '\t');
+    if runs {
+        TermPaste::Ask
+    } else {
+        TermPaste::Send(body.to_owned())
+    }
+}
+
 /// Rows/cols requested for the panel's PTY and VT parser.
 const TERM_ROWS: u16 = 40;
 const TERM_COLS: u16 = 120;
@@ -496,6 +523,9 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot) -> El {
             last = i + 1;
         }
     }
+    if !snap.scrollbar.at_bottom {
+        last = snap.screen_rows.len();
+    }
     let rows: Vec<Rc<GridRow>> = snap.screen_rows[..last]
         .iter()
         .map(|row| Rc::new(term_grid_row(row, &m, sel_color)))
@@ -508,35 +538,103 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot) -> El {
             // ⌘-chords belong to the app except ⌘C on a selection, which copies like OpenCode's
             // `Bind::CopySelection`.
             if ev.mods.cmd && !ev.mods.ctrl {
-                if let Key::Command('c') = ev.key {
-                    let text = match sess.vt.lock() {
-                        Ok(core) => core.selected_text(),
-                        Err(_) => None,
-                    };
-                    if let Some(t) = text {
-                        if !t.is_empty() {
-                            tx.copy(t);
-                            return true;
+                match ev.key {
+                    Key::Command('c') => {
+                        let text = match sess.vt.lock() {
+                            Ok(core) => core.selected_text(),
+                            Err(_) => None,
+                        };
+                        if let Some(t) = text {
+                            if !t.is_empty() {
+                                tx.copy(t);
+                                return true;
+                            }
                         }
+                        return false;
                     }
+                    Key::Command('v') => {
+                        tx.read_clipboard(|s: &mut State, content, _tx| {
+                            s.paste_into_term(content.text().to_owned());
+                        });
+                        return true;
+                    }
+                    _ => return false,
                 }
-                return false;
             }
             let Some(ki) = term_key_input(ev) else { return false };
             let bytes = match sess.vt.lock() {
                 Ok(mut core) => core.encode_key(&ki),
                 Err(_) => return false,
             };
-            if !bytes.is_empty() {
-                use std::io::Write;
-                if let Ok(mut w) = sess.writer.lock() {
-                    let _ = w.write_all(&bytes);
-                    let _ = w.flush();
-                }
-            }
+            drop(sess);
+            s.send_term_bytes(&bytes);
             true
         },
-    ).on_drag(
+    ).on_wheel(|s: &mut State, w: rune::WheelEvent, _tx: &mut Tx| -> bool {
+        let Some(sess) = s.term_session.clone() else { return false };
+        if w.dy.abs() < f32::EPSILON && w.dx.abs() < f32::EPSILON {
+            return false;
+        }
+        let m = term_metrics();
+        // OpenCode `grid/pointer.rs` (`scroll_by_px`): accumulate pixel deltas, scroll whole lines.
+        let step = m.cell_h * 3.0;
+        let accum = s.term_scroll_accum + w.dy;
+        let lines = (accum / step).trunc() as isize;
+        s.term_scroll_accum = accum - (lines as f32) * step;
+        if lines == 0 {
+            return true;
+        }
+        let Ok(mut core) = sess.vt.lock() else { return true };
+        let snap = match s.term_screen.as_ref() {
+            Some(sn) => (sn.alt_screen, sn.mouse_tracking, sn.cols, sn.rows),
+            None => return true,
+        };
+        let (alt, tracking, cols, rows) = snap;
+        if tracking && !w.mods.shift {
+            // Mouse reporting: the wheel goes to the program, like a hardware terminal.
+            let btn = if lines > 0 {
+                hermes_desk_terminal::MouseBtn::WheelUp
+            } else {
+                hermes_desk_terminal::MouseBtn::WheelDown
+            };
+            for _ in 0..lines.unsigned_abs().min(10) {
+                let bytes = core.encode_mouse(hermes_desk_terminal::MouseInput {
+                    x_px: w.x.clamp(0.0, f32::from(cols) * m.cell_w),
+                    y_px: w.y.clamp(0.0, f32::from(rows) * m.cell_h),
+                    kind: hermes_desk_terminal::MouseKind::Press,
+                    button: btn,
+                    shift: w.mods.shift,
+                    ctrl: w.mods.ctrl,
+                    alt: w.mods.alt,
+                    cmd: w.mods.cmd,
+                });
+                drop(core);
+                s.send_term_bytes(&bytes);
+                core = match sess.vt.lock() {
+                    Ok(c) => c,
+                    Err(_) => return true,
+                };
+            }
+        } else if alt {
+            // Alternate screen has no scrollback: arrows, as xterm's alternate scroll (`?1007`).
+            let key = if lines > 0 {
+                hermes_desk_terminal::GhosttyKey::ArrowUp
+            } else {
+                hermes_desk_terminal::GhosttyKey::ArrowDown
+            };
+            let mut bytes = Vec::new();
+            for _ in 0..lines.unsigned_abs().min(50) {
+                bytes.extend(core.encode_key(&hermes_desk_terminal::KeyInput::press(key)));
+            }
+            drop(core);
+            s.send_term_bytes(&bytes);
+            return true;
+        } else {
+            core.scroll(hermes_desk_terminal::ScrollOp::Delta(-lines));
+        }
+        s.term_screen = Some(core.snapshot());
+        true
+    }).on_drag(
         move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let Some(sess) = s.term_session.clone() else { return };
             let Some(dims) = s.term_screen.as_ref().map(|sc| (sc.cols, sc.rows)) else { return };
@@ -718,6 +816,9 @@ struct State {
     term_output: String,
     term_screen: Option<Arc<hermes_desk_terminal::TerminalSnapshot>>,
     term_sel_anchor: Option<hermes_desk_terminal::GridPoint>,
+    term_scroll_accum: f32,
+    term_size: (u16, u16),
+    term_pending_paste: Option<String>,
     term_running: bool,
     term_cwd: Option<String>,
     term_session: Option<Arc<TermSession>>,
@@ -813,6 +914,9 @@ impl State {
             term_output: String::new(),
             term_screen: None,
             term_sel_anchor: None,
+            term_scroll_accum: 0.0,
+            term_size: (TERM_COLS, TERM_ROWS),
+            term_pending_paste: None,
             term_running: false,
             term_cwd: None,
             term_session: None,
@@ -1018,6 +1122,81 @@ impl State {
                 false
             }
         }
+    }
+
+    /// Sends raw bytes to the PTY (keys and pastes go through the same path).
+    fn send_term_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        use std::io::Write;
+        if let Some(sess) = self.term_session.as_ref() {
+            if let Ok(mut w) = sess.writer.lock() {
+                let _ = w.write_all(bytes);
+                let _ = w.flush();
+            }
+        }
+    }
+
+    /// Panel geometry → cols/rows: resizes both the Ghostty core and the PTY (TIOCSWINSZ), like
+    /// OpenCode's terminal surface does when its pane changes size.
+    fn apply_term_size(&mut self, w: f32, h: f32) {
+        let m = term_metrics();
+        let cols = ((w - 20.0) / m.cell_w).floor().max(20.0).min(400.0) as u16;
+        let rows = ((h - 16.0) / m.cell_h).floor().max(4.0).min(200.0) as u16;
+        if (cols, rows) == self.term_size {
+            return;
+        }
+        self.term_size = (cols, rows);
+        let Some(sess) = self.term_session.clone() else { return };
+        if let Ok(mut core) = sess.vt.lock() {
+            core.resize(cols, rows, m.cell_w as u32, m.cell_h as u32);
+            self.term_screen = Some(core.snapshot());
+        }
+        {
+            let guard = sess.master.lock();
+            if let Ok(master) = guard {
+                use portable_pty::PtySize;
+                let _ = master.resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: (f32::from(cols) * m.cell_w) as u16,
+                    pixel_height: (f32::from(rows) * m.cell_h) as u16,
+                });
+            }
+        };
+    }
+
+    /// Puts clipboard text into the running program: straight when the paste is safe, otherwise
+    /// asks first (banner below the grid), as OpenCode's paste guard does.
+    fn paste_into_term(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(sess) = self.term_session.clone() else { return };
+        let Ok(mut core) = sess.vt.lock() else { return };
+        let bracketed = core.snapshot().bracketed_paste;
+        match term_paste_judge(&text, bracketed) {
+            TermPaste::Send(t) => {
+                let bytes = core.encode_paste(&t);
+                drop(core);
+                self.send_term_bytes(&bytes);
+                self.term_pending_paste = None;
+            }
+            TermPaste::Ask => {
+                self.term_pending_paste = Some(text);
+            }
+        }
+    }
+
+    fn confirm_term_paste(&mut self) {
+        let Some(text) = self.term_pending_paste.take() else { return };
+        let Some(sess) = self.term_session.clone() else { return };
+        let bytes = match sess.vt.lock() {
+            Ok(core) => core.encode_paste(&text),
+            Err(_) => return,
+        };
+        self.send_term_bytes(&bytes);
     }
 
     fn run_term_cmd(&mut self) {
@@ -3538,6 +3717,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .px(10.0)
                         .py(8.0)
                         .clip_soft(8.0)
+                        .on_layout(|s: &mut State, rect: [f32; 4]| {
+                            s.apply_term_size(rect[2], rect[3]);
+                        })
                         .child(term_screen_el(snap)),
                     None => col().w_full().grow(1.0).min_h(0.0).child(md),
                 };
@@ -3563,22 +3745,67 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .radius(8.0)
                     .child(text("$").font(LABEL).color(muted))
                     .child(term_input);
-                col()
+                let mut term_col = col()
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(
-                        col()
+                    .px(12.0)
+                    .pt(4.0)
+                    .pb(8.0)
+                    .child(term_view);
+                if let Some(pending) = s.term_pending_paste.clone() {
+                    let preview: String = pending
+                        .lines()
+                        .take(3)
+                        .map(|l| l.chars().take(60).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    term_col = term_col.child(
+                        row()
+                            .key("panel-term-paste-banner")
                             .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .px(12.0)
-                            .pt(4.0)
-                            .pb(8.0)
-                            .child(term_view)
-                            .scroll(ScrollSpec { stick_bottom: true }),
-                    )
-                    .child(el().w_full().px(12.0).pb(12.0).child(prompt_bar))
+                            .mt(6.0)
+                            .px(10.0)
+                            .py(6.0)
+                            .gap(8.0)
+                            .center_y()
+                            .fill(surface_raised)
+                            .border(1.0, border)
+                            .radius(8.0)
+                            .child(
+                                text(format!("Paste runs commands: {preview}"))
+                                    .font(LABEL_SM)
+                                    .color(fg)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                el().key("panel-term-paste-ok")
+                                    .role("button")
+                                    .h(24.0)
+                                    .px(8.0)
+                                    .radius(6.0)
+                                    .center_y()
+                                    .hover(hover_bg)
+                                    .on_press(|s: &mut State| s.confirm_term_paste())
+                                    .child(text("Paste").font(LABEL_SM).color(fg)),
+                            )
+                            .child(
+                                el().key("panel-term-paste-cancel")
+                                    .role("button")
+                                    .h(24.0)
+                                    .px(8.0)
+                                    .radius(6.0)
+                                    .center_y()
+                                    .hover(hover_bg)
+                                    .on_press(|s: &mut State| s.term_pending_paste = None)
+                                    .child(text("Cancel").font(LABEL_SM).color(muted)),
+                            ),
+                    );
+                }
+                term_col
+                    .child(el().w_full().pb(4.0).child(prompt_bar))
             }
             SidePanel::Files => {
                 let mut list = col().key("panel-files").w_full().gap(1.0).px(8.0).pt(4.0).pb(8.0);
@@ -4320,4 +4547,26 @@ fn main() {
     #[cfg(target_os = "macos")]
     let app = app.titlebar(rune::Titlebar::new(TITLEBAR_H).traffic_lights(14.0, 15.0));
     app.run();
+}
+
+#[cfg(test)]
+mod term_tests {
+    use super::*;
+
+    #[test]
+    fn paste_guard_matches_opencode() {
+        // bracketed paste: always sent as one paste
+        assert!(matches!(term_paste_judge("a\nb\n", true), TermPaste::Send(_)));
+        // unbracketed single line: sent as-is
+        assert!(matches!(term_paste_judge("ls -la\n", false), TermPaste::Send(_)));
+        // unbracketed multi-line: asks first
+        assert!(matches!(term_paste_judge("rm a\nrm b\n", false), TermPaste::Ask));
+        // a forged paste-end always asks
+        assert!(matches!(term_paste_judge("x\x1b[201~y", true), TermPaste::Ask));
+        // trailing break stripped for the unbracketed decision
+        match term_paste_judge("echo hi\n", false) {
+            TermPaste::Send(t) => assert_eq!(t, "echo hi"),
+            TermPaste::Ask => panic!("single line should be sent"),
+        }
+    }
 }
