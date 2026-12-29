@@ -24,6 +24,8 @@ const LABEL_SM: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.02)
 const TITLE: TextStyle = TextStyle::new(16.0, 560.0).lh(22.0).tracking(-0.04);
 const HERO: TextStyle = TextStyle::new(24.0, 560.0).lh(30.0).tracking(-0.04);
 const BADGE: TextStyle = TextStyle::new(10.0, 650.0).lh(12.0);
+/// OpenCode `keycap::LABEL_MD` (11 pt weight 530) for 18 pt keycap chips.
+const KEYCAP: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05);
 const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 
 const SIDEBAR_W: f32 = 240.0;
@@ -185,6 +187,7 @@ struct State {
     selected_sessions: std::collections::HashSet<usize>,
     selection_anchor: Option<usize>,
     dropdown_anchor: Option<&'static str>,
+    panel_menu_open: bool,
     dd_query: TextEdit,
     status: String,
     rx: Receiver<UiEvent>,
@@ -269,6 +272,7 @@ impl State {
             selected_sessions: std::collections::HashSet::new(),
             selection_anchor: None,
             dropdown_anchor: None,
+            panel_menu_open: false,
             dd_query: TextEdit::new(""),
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
@@ -2540,49 +2544,145 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     body = body.child(panel_frame);
     if let Some(panel) = s.side_panel.clone() {
-        // OpenCode `side-launchers`: 41pt cards, 8 radius, 0.5 border, keycap chips.
-        let launcher = |key: &'static str, glyph: &'static Icon, title: &'static str, caps: &'static str, target: SidePanel| {
-            row()
-                .key(key)
+        // --- OpenCode side panel (features/panels): 48 pt tab strip (28 pt tabs, 6 radius, 8 apart,
+        // `+` add button) above the pane body; the New Tab view is a centered 560 pt column of 41 pt
+        // launcher cards with 18 pt keycap chords (`view/strip.rs`, `menus.rs`, `keycap.rs`).
+        let keycap = |label: &str| -> El {
+            let single = label.chars().count() <= 1;
+            let mut cap = row()
+                .h(18.0)
+                .center()
+                .radius(4.0)
+                .fill(fg.alpha(if dark { 0.082 } else { 0.062 }));
+            cap = if single { cap.w(18.0) } else { cap.min_w(18.0).px(5.0) };
+            cap.child(text(label.to_uppercase()).font(KEYCAP).color(muted))
+        };
+        let chord = |caps: [&str; 3]| -> El {
+            let mut r = row().gap(3.0).center_y();
+            for c in caps {
+                r = r.child(keycap(c));
+            }
+            r
+        };
+
+        let panel_tab: Option<(&'static Icon, String)> = match &panel {
+            SidePanel::Launcher => None,
+            SidePanel::Review => Some((&ic::REVIEW, "Review".to_string())),
+            SidePanel::Files => Some((&ic::CODE_LINES, "Open file".to_string())),
+            SidePanel::File(f) => Some((&ic::CODE_LINES, f.clone())),
+            SidePanel::Terminal => Some((&ic::CONSOLE, "Terminal".to_string())),
+        };
+
+        let mut strip = row().key("panel-tab-strip").gap(8.0).center_y().grow(1.0).min_w(0.0);
+        if let Some((glyph, title)) = panel_tab {
+            strip = strip.child(
+                row()
+                    .key("panel-tab")
+                    .role("tab")
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(surface_raised)
+                    .child(icon(glyph, 14.0).color(muted))
+                    .child(
+                        text(title)
+                            .font(LABEL)
+                            .color(fg)
+                            .truncate()
+                            .max_w(180.0),
+                    )
+                    .child(
+                        el().key("panel-tab-close")
+                            .role("button")
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover(hover_bg)
+                            .on_press(|s: &mut State| {
+                                s.side_panel = None;
+                                s.panel_menu_open = false;
+                            })
+                            .child(icon(&ic::CLOSE, 12.0).color(muted)),
+                    ),
+            );
+        }
+        strip = strip.child(
+            el().key("panel-add")
                 .role("button")
-                .w_full()
-                .h(41.0)
-                .px(14.0)
-                .gap(16.0)
-                .center_y()
-                .radius(8.0)
-                .fill(surface_raised)
-                .border(0.5, border)
+                .size(28.0, 28.0)
+                .radius(6.0)
+                .center()
                 .hover(hover_bg)
-                .on_press(move |s: &mut State| s.open_panel(target.clone()))
-                .child(
-                    row().gap(8.0).center_y().grow(1.0).min_w(0.0)
-                        .child(icon(glyph, 16.0).color(muted))
-                        .child(text(title).font(BODY).color(fg)),
-                )
-                .child(text(caps).font(LABEL_SM).color(muted))
-        };
-        let header = |title: String| {
-            row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
-                .child(
-                    el().key("panel-back").role("button").size(22.0, 22.0).radius(5.0).center()
-                        .hover(hover_bg)
-                        .on_press(|s: &mut State| s.side_panel = Some(SidePanel::Launcher))
-                        .child(icon(&ic::ARROW_LEFT, 14.0).color(muted)),
-                )
-                .child(text(title).font(LABEL).color(fg).truncate().grow(1.0).shrink().min_w(0.0))
-                .child(
-                    el().key("panel-close").role("button").size(22.0, 22.0).radius(5.0).center()
-                        .hover(hover_bg)
-                        .on_press(|s: &mut State| s.side_panel = None)
-                        .child(icon(&ic::CLOSE, 14.0).color(muted)),
-                )
-        };
+                .on_press(|s: &mut State| s.panel_menu_open = !s.panel_menu_open)
+                .child(icon(&ic::PLUS, 14.0).color(muted)),
+        );
+        let tab_bar = row()
+            .key("panel-tab-bar")
+            .w_full()
+            .h(48.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .child(strip);
+
         let content: El = match &panel {
-            SidePanel::Launcher => col().w_full().grow(1.0).min_h(0.0).px(24.0).pt(48.0).gap(12.0)
-                .child(launcher("launch-review", &ic::REVIEW, "Review", "⌃⌘R", SidePanel::Review))
-                .child(launcher("launch-files", &ic::CODE_LINES, "Open file", "⌃⌘P", SidePanel::Files))
-                .child(launcher("launch-terminal", &ic::CONSOLE, "Terminal", "⌃⌥T", SidePanel::Terminal)),
+            SidePanel::Launcher => {
+                let card = |key: &'static str, glyph: &'static Icon, title: &'static str, caps: [&str; 3], target: SidePanel| {
+                    row()
+                        .key(key)
+                        .role("button")
+                        .w_full()
+                        .h(41.0)
+                        .px(14.0)
+                        .gap(16.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(surface_raised)
+                        .border(0.5, border)
+                        .hover(hover_bg)
+                        .on_press(move |s: &mut State| {
+                            s.panel_menu_open = false;
+                            s.open_panel(target.clone());
+                        })
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(icon(glyph, 16.0).color(muted))
+                                .child(text(title).font(BODY).color(fg)),
+                        )
+                        .child(chord(caps))
+                };
+                let list = col()
+                    .key("side-launchers")
+                    .w_full()
+                    .max_w(560.0)
+                    .pt(48.0)
+                    .pb(40.0)
+                    .gap(12.0)
+                    .child(card("launch-review", &ic::REVIEW, "Review", ["⌃", "⌘", "R"], SidePanel::Review))
+                    .child(card("launch-files", &ic::CODE_LINES, "Open file", ["⌃", "⌘", "P"], SidePanel::Files))
+                    .child(card("launch-terminal", &ic::CONSOLE, "Terminal", ["⌃", "⌥", "T"], SidePanel::Terminal));
+                col()
+                    .key("side-new-tab-view")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(
+                        col()
+                            .key("side-new-tab-scroll")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .px(24.0)
+                            .scroll(ScrollSpec { stick_bottom: false })
+                            .child(row().w_full().center().child(list)),
+                    )
+            }
             SidePanel::Terminal => {
                 let cwd_label = s
                     .term_cwd
@@ -2594,13 +2694,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .and_then(|n| n.to_str())
                     .unwrap_or(cwd_label);
                 let out_md = if s.term_output.is_empty() {
-                    format!("```sh
-# Ready in {short_cwd}
-```")
+                    format!("```sh\n# Ready in {short_cwd}\n```")
                 } else {
-                    format!("```sh
-{}
-```", s.term_output.trim_end())
+                    format!("```sh\n{}\n```", s.term_output.trim_end())
                 };
                 let md = Markdown::new(out_md).key("panel-term-md").selectable(true).build(k);
                 let term_input = text_input(&s.term_input, LABEL_SM)
@@ -2625,42 +2721,139 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .radius(8.0)
                     .child(text("$").font(LABEL).color(muted))
                     .child(term_input);
-                col().w_full().grow(1.0).min_h(0.0)
-                    .child(header(format!("Terminal · {short_cwd}")))
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
                     .child(
-                        col().w_full().grow(1.0).min_h(0.0).px(12.0).pb(8.0)
+                        col()
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .px(12.0)
+                            .pt(4.0)
+                            .pb(8.0)
                             .child(md)
                             .scroll(ScrollSpec { stick_bottom: true }),
                     )
                     .child(el().w_full().px(12.0).pb(12.0).child(prompt_bar))
             }
             SidePanel::Files => {
-                let mut list = col().key("panel-files").w_full().gap(1.0).px(8.0);
+                let mut list = col().key("panel-files").w_full().gap(1.0).px(8.0).pt(4.0).pb(8.0);
                 for f in &s.panel_files {
                     let fp = f.clone();
                     list = list.child(
-                        row().key(format!("pf-{f}")).role("button").w_full().h(24.0).px(8.0).center_y().radius(5.0)
+                        row()
+                            .key(format!("pf-{f}"))
+                            .role("button")
+                            .w_full()
+                            .h(26.0)
+                            .px(8.0)
+                            .gap(8.0)
+                            .center_y()
+                            .radius(6.0)
                             .hover(hover_bg)
                             .on_press(move |s: &mut State| s.open_panel(SidePanel::File(fp.clone())))
-                            .child(text(f.clone()).font(LABEL_SM).color(fg).truncate()),
+                            .child(icon(&ic::CODE_LINES, 14.0).color(muted))
+                            .child(text(f.clone()).font(LABEL_SM).color(fg).truncate().grow(1.0).shrink().min_w(0.0)),
                     );
                 }
-                col().w_full().grow(1.0).min_h(0.0)
-                    .child(header(format!("Open file · {}", s.panel_files.len())))
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
                     .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }))
             }
             SidePanel::Review | SidePanel::File(_) => {
-                let title = match &panel { SidePanel::File(f) => f.clone(), _ => "Review".to_string() };
                 let md = Markdown::new(s.panel_body.clone()).key("panel-md").selectable(true).build(k);
-                col().w_full().grow(1.0).min_h(0.0)
-                    .child(header(title))
-                    .child(col().w_full().grow(1.0).min_h(0.0).px(12.0).pb(12.0).child(md).scroll(ScrollSpec { stick_bottom: false }))
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .px(12.0)
+                            .pb(12.0)
+                            .child(md)
+                            .scroll(ScrollSpec { stick_bottom: false }),
+                    )
             }
         };
+
         body = body.child(
-            el().key("side-region").w(480.0).h_full().ml(8.0).radius(10.0).fill(bg).border(1.0, border).clip_soft(10.0)
-                .child(content),
+            el().key("side-region")
+                .w(480.0)
+                .h_full()
+                .ml(8.0)
+                .radius(10.0)
+                .fill(bg)
+                .border(1.0, border)
+                .clip_soft(10.0)
+                .child(col().w_full().h_full().min_h(0.0).child(tab_bar).child(content)),
         );
+
+        // The tab strip's `+` add menu (opencode-ui popover: 220 wide, option rows with keycaps).
+        if s.panel_menu_open {
+            if let Some([ax, ay, _aw, ah]) = rune::memo::window_layout("panel-add") {
+                let opts: [(&'static str, &'static Icon, &'static str, [&str; 3], SidePanel); 3] = [
+                    ("add-review", &ic::REVIEW, "Review", ["⌃", "⌘", "R"], SidePanel::Review),
+                    ("add-files", &ic::CODE_LINES, "Open file", ["⌃", "⌘", "P"], SidePanel::Files),
+                    ("add-terminal", &ic::CONSOLE, "Terminal", ["⌃", "⌥", "T"], SidePanel::Terminal),
+                ];
+                let mut rows = col().key("panel-add-rows").w_full().px(4.0).py(4.0).gap(1.0);
+                for (key, glyph, title, caps, target) in opts {
+                    rows = rows.child(
+                        row()
+                            .key(key)
+                            .role("menuitem")
+                            .w_full()
+                            .h(32.0)
+                            .px(10.0)
+                            .gap(8.0)
+                            .center_y()
+                            .radius(6.0)
+                            .hover(hover_bg)
+                            .press(pressed_bg)
+                            .on_press(move |s: &mut State| {
+                                s.panel_menu_open = false;
+                                s.open_panel(target.clone());
+                            })
+                            .child(icon(glyph, 16.0).color(muted))
+                            .child(text(title).font(BODY).color(fg).grow(1.0))
+                            .child(chord(caps)),
+                    );
+                }
+                let menu = col()
+                    .key("panel-add-menu")
+                    .w(220.0)
+                    .radius(8.0)
+                    .fill(surface_raised)
+                    .border(1.0, border)
+                    .clip_soft(8.0)
+                    .box_shadow(Shadow {
+                        y: 8.0,
+                        blur: 24.0,
+                        spread: 0.0,
+                        color: Color::BLACK.alpha(if dark { 0.5 } else { 0.2 }),
+                        ..Shadow::default()
+                    })
+                    .child(rows);
+                let wz = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+                let mx = ax.min(wz[0] - 220.0 - 8.0).max(8.0);
+                body = body.child(
+                    el().key("panel-add-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .on_press(|s: &mut State| s.panel_menu_open = false)
+                        .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.panel_menu_open = false),
+                );
+                body = body.child(menu.absolute(mx, ay + ah + 4.0));
+            }
+        }
     }
 
     let root = col()
