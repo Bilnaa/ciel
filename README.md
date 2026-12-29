@@ -114,6 +114,10 @@ The agent announces an image at the end of a reply with a `MEDIA:<absolute path>
 
 `hermes-desk-terminal` embeds `libghostty-vt` and its rendering. It powers the application's interactive terminal: a real shell, typed directly into the grid, with no separate input box.
 
+## Application icon
+
+The icon is vector geometry, not an image file: `scripts/gen_macos_icon.swift` draws it with CoreGraphics (a four-point star between two rising wings, ice blue on a midnight squircle) and `scripts/build_icns.sh [--install]` turns it into `AppIcon.icns` — and installs it into the bundle with `--install`.
+
 ## Checks
 
 The same guardrails as OpenCode's CI, only lighter:
