@@ -290,6 +290,9 @@ struct State {
     picker_open: bool,
     picker_query: TextEdit,
     picker_index: usize,
+    new_ws_open: bool,
+    new_ws_input: TextEdit,
+    new_ws_error: String,
     server_input: TextEdit,
     token_input: TextEdit,
     mount_input: TextEdit,
@@ -380,6 +383,9 @@ impl State {
             picker_open: false,
             picker_query: TextEdit::new(""),
             picker_index: 0,
+            new_ws_open: false,
+            new_ws_input: TextEdit::new(""),
+            new_ws_error: String::new(),
             server_input: TextEdit::new(&cfg.server_url),
             token_input: TextEdit::new(&cfg.token),
             mount_input: TextEdit::new("."),
@@ -682,6 +688,17 @@ impl State {
     }
 
     fn handle_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.new_ws_open {
+            match &ev.key {
+                Key::Escape => {
+                    self.new_ws_open = false;
+                    self.new_ws_error.clear();
+                }
+                Key::Enter => self.create_workspace_from_path(),
+                _ => {}
+            }
+            return true;
+        }
         if ev.key == Key::Escape && self.dropdown_anchor.is_some() {
             self.dropdown_anchor = None;
             return true;
@@ -797,11 +814,42 @@ impl State {
     }
 
     fn mount_local(&mut self) {
+        let raw = self.mount_input.text.trim().to_string();
+        self.mount_path(raw);
+    }
+
+    /// Create a workspace from any folder path on this machine: the path is resolved (`~`
+    /// expanded, symlinks canonicalised), checked to be a directory, then registered with the
+    /// hub and served by a mount loop exactly like `hermes-desk connect <dir>`.
+    fn create_workspace_from_path(&mut self) {
+        let raw = self.new_ws_input.text.trim().to_string();
+        if raw.is_empty() {
+            self.new_ws_error = "Enter a folder path".to_string();
+            return;
+        }
+        let expanded = expand_home(&raw);
+        let canon = match std::fs::canonicalize(&expanded) {
+            Ok(p) => p,
+            Err(e) => {
+                self.new_ws_error = format!("{raw}: {e}");
+                return;
+            }
+        };
+        if !canon.is_dir() {
+            self.new_ws_error = format!("{raw} is not a directory");
+            return;
+        }
+        self.new_ws_error.clear();
+        self.new_ws_open = false;
+        self.mount_path(canon.to_string_lossy().to_string());
+    }
+
+    fn mount_path(&mut self, raw: String) {
         let Some(client) = self.client() else {
             self.status = "Configure server URL first".to_string();
+            self.new_ws_error = "Configure the server URL first".to_string();
             return;
         };
-        let raw = self.mount_input.text.trim().to_string();
         if raw.is_empty() {
             self.status = "Enter a folder path to mount".to_string();
             return;
@@ -1049,6 +1097,9 @@ impl State {
                 }
                 UiEvent::Mounted(Err(e)) => {
                     self.status = format!("Mount error: {e}");
+                    if self.new_ws_open {
+                        self.new_ws_error = e;
+                    }
                 }
                 UiEvent::ChatDelta(chunk) => {
                     if let Some(last) = self.current_session_mut().messages.last_mut() {
@@ -1668,10 +1719,12 @@ fn workspace_picker_modal(
                 .hover(hover_bg)
                 .on_press(|s: &mut State| {
                     s.picker_open = false;
-                    s.tab = Tab::Settings;
+                    s.new_ws_open = true;
+                    s.new_ws_input = TextEdit::new("");
+                    s.new_ws_error.clear();
                 })
                 .child(icon(&ic::FOLDER_ADD_LEFT, 14.0).color(muted))
-                .child(text("Mount local folder...").font(LABEL).color(fg)),
+                .child(text("New workspace from path...").font(LABEL).color(fg)),
         );
 
     let search_bar = row()
@@ -1787,6 +1840,140 @@ fn workspace_picker_modal(
         .child(modal.absolute(dlg_x, dlg_y))
 }
 
+/// "New workspace from path" dialog: the hub registers whatever directory is typed here and
+/// this machine serves it through a mount loop, so the folder becomes a regular workspace.
+fn new_workspace_modal(
+    s: &State,
+    dark: bool,
+    bg: Color,
+    surface: Color,
+    border: Color,
+    fg: Color,
+    muted: Color,
+    hover_bg: Color,
+    pressed_bg: Color,
+) -> El {
+    let [win_w, win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+    let dlg_w = (win_w - 32.0).min(440.0).max(0.0);
+    let dlg_x = (win_w - dlg_w) / 2.0;
+
+    let cancel = el()
+        .key("new-ws-cancel")
+        .role("button")
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .hover(hover_bg)
+        .press(pressed_bg)
+        .on_press(|s: &mut State| {
+            s.new_ws_open = false;
+            s.new_ws_error.clear();
+        })
+        .child(text("Cancel").font(LABEL_SM).color(muted));
+
+    let create = el()
+        .key("new-ws-create")
+        .role("button")
+        .h(30.0)
+        .px(14.0)
+        .center()
+        .radius(6.0)
+        .fill(fg)
+        .hover(fg.alpha(0.88))
+        .press(fg.alpha(0.78))
+        .on_press(|s: &mut State| s.create_workspace_from_path())
+        .child(text("Create workspace").font(LABEL_SM).color(bg));
+
+    let mut body = col()
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .gap(10.0)
+        .child(text("New workspace").font(TITLE).color(fg))
+        .child(
+            text("Folder path on this machine. The folder is mounted as a workspace through the hub.")
+                .font(LABEL_SM)
+                .color(muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .center_y()
+                .radius(7.0)
+                .fill(bg)
+                .border(1.0, border)
+                .clip_x()
+                .child(
+                    text_input(&s.new_ws_input, BODY)
+                        .key("new-ws-path")
+                        .single_line()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .placeholder("/Users/you/dev/project", muted)
+                        .color(fg)
+                        .on_edit(|s: &mut State| &mut s.new_ws_input)
+                        .on_submit(|s: &mut State, _| s.create_workspace_from_path()),
+                ),
+        );
+    if !s.new_ws_error.is_empty() {
+        body = body.child(
+            text(s.new_ws_error.clone())
+                .font(LABEL_SM)
+                .color(Color::srgb_u8(239, 68, 68))
+                .wrap(),
+        );
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .justify_end()
+            .center_y()
+            .child(cancel)
+            .child(create),
+    );
+
+    let modal = col()
+        .key("new-workspace-modal")
+        .w(dlg_w)
+        .radius(12.0)
+        .fill(surface)
+        .border(1.0, border)
+        .clip_soft(12.0)
+        .box_shadow(Shadow {
+            y: 16.0,
+            blur: 40.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(if dark { 0.55 } else { 0.22 }),
+            ..Shadow::default()
+        })
+        .child(body);
+    let dlg_y = ((win_h * 0.28).max(0.0)).min((win_h - 200.0).max(0.0));
+
+    el()
+        .key("new-workspace-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key("new-workspace-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(if dark { 0.48 } else { 0.28 }))
+                .on_press(|s: &mut State| {
+                    s.new_ws_open = false;
+                    s.new_ws_error.clear();
+                }),
+        )
+        .child(modal.absolute(dlg_x, dlg_y))
+}
+
 /// Open an external URL in the system default browser (http/https/mailto only).
 fn open_external_url(url: &str) {
     let trimmed = url.trim();
@@ -1828,6 +2015,18 @@ fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
         .child(icon(&ic::ARROW_UP, 15.0).color(ink))
 }
 
+
+/// Expand a leading `~` the way a shell would; everything else is taken as given.
+fn expand_home(raw: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if raw == "~" {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
 
 /// OpenCode width rules (features/panels/src/width.rs): the conversation is the reference
 /// width (600 default, 450 before a drag, 400 after), the side pane takes what remains
@@ -3252,6 +3451,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             pressed_bg,
         ));
     }
+    if s.new_ws_open {
+        layered = layered.child(new_workspace_modal(
+            s,
+            dark,
+            bg,
+            surface_raised,
+            border,
+            fg,
+            muted,
+            hover_bg,
+            pressed_bg,
+        ));
+    }
     if let Some((mx, my, target)) = s.context_menu.clone() {
         let ctx_row = |key: &'static str, glyph: &'static Icon, label: &'static str, hint: &'static str| {
             row()
@@ -3593,6 +3805,13 @@ fn main() {
             s.sessions = vec![new_session_record(Some("mac-3.home-mobile".to_string()))];
             s.active_session = 0;
             s.side_panel = Some(SidePanel::Launcher);
+            s.status = "1 workspace".to_string();
+        }),
+        ("newws", |s: &mut State| {
+            s.dark_override = Some(true);
+            s.new_ws_open = true;
+            s.new_ws_input = TextEdit::new("/Users/nabil/dev/hermes-desk-not-there");
+            s.new_ws_error = "Cannot open /Users/nabil/dev/hermes-desk-not-there: No such file or directory".to_string();
             s.status = "1 workspace".to_string();
         }),
         ("settings", |s: &mut State| {
