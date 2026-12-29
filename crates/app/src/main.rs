@@ -1042,7 +1042,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .leading(sidebar_btn)
         .leading(new_btn)
         .center(title_center)
-        .trailing(text(s.status.clone()).font(LABEL_SM).color(muted))
         .build(k);
 
     // Sidebar (OpenCode 240pt vertical sidebar, clean inset padding, no theme button clutter)
@@ -1166,15 +1165,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             for (i, m) in sess.messages.iter().enumerate() {
                 let is_user = m.role == "You";
                 if is_user {
-                    let bubble = col()
+                    let bubble = row()
                         .key(format!("msg-{}-{}", sess.key, m.id))
                         .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .radius(8.0)
-                        .fill(surface_raised)
-                        .border(1.0, border)
-                        .child(text(m.content.clone()).font(BODY).color(fg).w_full());
+                        .justify_end()
+                        .child(
+                            el().max_w(560.0)
+                                .px(14.0)
+                                .py(9.0)
+                                .radius(10.0)
+                                .fill(surface_raised)
+                                .border(1.0, border)
+                                .child(text(m.content.clone()).font(BODY).color(fg)),
+                        );
                     msg_list = msg_list.child(bubble);
                 } else {
                     let is_streaming = s.streaming && i == last_idx;
@@ -1191,6 +1194,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(md);
                     msg_list = msg_list.child(block);
                 }
+            }
+            if s.streaming {
+                let label = if s.status.is_empty() || s.status == "Ready" {
+                    "Thinking...".to_string()
+                } else {
+                    s.status.clone()
+                };
+                msg_list = msg_list.child(
+                    row()
+                        .key("timeline-status")
+                        .w_full()
+                        .px(4.0)
+                        .py(4.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(label).font(LABEL_SM).color(muted)),
+                );
+            } else if s.status.starts_with("Error:") || s.status.starts_with("Offline") {
+                msg_list = msg_list.child(
+                    row()
+                        .key("timeline-error")
+                        .w_full()
+                        .px(4.0)
+                        .py(4.0)
+                        .child(text(s.status.clone()).font(LABEL_SM).color(muted)),
+                );
             }
             if sess.messages.is_empty() {
                 let hero_ws_btn = col()
