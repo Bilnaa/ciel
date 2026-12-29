@@ -129,6 +129,10 @@ cargo test --workspace
 
 `.github/workflows/check.yml` replays them on every pull request and on `main` (Ubuntu 24.04, Cargo cache and `libghostty-vt` cache). `rust-toolchain.toml` pins the repository's Rust version.
 
+## Author
+
+Nabil Mehdi — [github.com/Bilnaa](https://github.com/Bilnaa)
+
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
