@@ -184,6 +184,8 @@ struct State {
     context_menu: Option<(f32, f32, ContextMenuTarget)>,
     selected_sessions: std::collections::HashSet<usize>,
     selection_anchor: Option<usize>,
+    dropdown_anchor: Option<&'static str>,
+    dd_query: TextEdit,
     status: String,
     rx: Receiver<UiEvent>,
     tx: Sender<UiEvent>,
@@ -266,6 +268,8 @@ impl State {
             context_menu: None,
             selected_sessions: std::collections::HashSet::new(),
             selection_anchor: None,
+            dropdown_anchor: None,
+            dd_query: TextEdit::new(""),
             status: if cfg.server_url.is_empty() {
                 "Configure server URL in Settings".to_string()
             } else {
@@ -338,10 +342,20 @@ impl State {
         self.picker_open = false;
     }
 
+    fn open_dropdown(&mut self, anchor: &'static str) {
+        self.dropdown_anchor = if self.dropdown_anchor == Some(anchor) {
+            None
+        } else {
+            self.dd_query = TextEdit::new("");
+            Some(anchor)
+        };
+    }
+
     fn select_workspace(&mut self, workspace_id: Option<String>) {
         self.active_workspace = workspace_id.clone();
         self.current_session_mut().workspace_id = workspace_id;
         self.picker_open = false;
+        self.dropdown_anchor = None;
         self.tab = Tab::Chat;
         self.persist();
     }
@@ -563,6 +577,10 @@ cd: no such directory: {target}
     }
 
     fn handle_key(&mut self, ev: &KeyEvent) -> bool {
+        if ev.key == Key::Escape && self.dropdown_anchor.is_some() {
+            self.dropdown_anchor = None;
+            return true;
+        }
         if ev.key == Key::Escape && self.context_menu.is_some() {
             self.context_menu = None;
             return true;
@@ -2178,7 +2196,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .py(2.0)
                     .radius(6.0)
                     .hover(hover_bg)
-                    .on_press(|s: &mut State| s.open_picker())
+                    .on_press(|s: &mut State| s.open_dropdown("hero-ws-picker"))
                     .child(
                         row()
                             .gap(6.0)
@@ -2244,7 +2262,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .radius(6.0)
                 .hover(hover_bg)
                 .press(pressed_bg)
-                .on_press(|s: &mut State| s.open_picker());
+                .on_press(|s: &mut State| s.open_dropdown("composer-ws-picker"));
             if let Some(ws) = s.active_workspace_info() {
                 composer_ws_btn = composer_ws_btn.child(workspace_badge(
                     &ws.name,
@@ -2822,6 +2840,123 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(scrim)
             .child(menu.absolute(mx.max(8.0), my.max(8.0)));
     }
+    // T3-style inline project dropdown anchored under its trigger (hero title / composer picker).
+    if let Some(anchor) = s.dropdown_anchor {
+        let wz = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+        if let Some([ax, ay, _aw, ah]) = rune::memo::window_layout(anchor) {
+            let dw = 300.0_f32.min((wz[0] - 16.0).max(160.0));
+            let dx = ax.min(wz[0] - dw - 8.0).max(8.0);
+            let dy = ay + ah + 6.0;
+            let max_h = ((wz[1] - dy - 8.0).max(120.0)).min(340.0);
+            let q = s.dd_query.text.trim().to_lowercase();
+            let mut rows: Vec<&WorkspaceInfo> = s
+                .workspaces
+                .iter()
+                .filter(|w| {
+                    q.is_empty()
+                        || w.name.to_lowercase().contains(&q)
+                        || w.host.to_lowercase().contains(&q)
+                        || w.os.to_lowercase().contains(&q)
+                        || w.root.to_lowercase().contains(&q)
+                })
+                .collect();
+            rows.sort_by_key(|w| (s.active_workspace.as_deref() != Some(w.id.as_str())) as u8);
+
+            let dd_search = row()
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::MAGNIFYING_GLASS, 13.0).color(muted))
+                .child(
+                    text_input(&s.dd_query, LABEL_SM)
+                        .key("dd-search")
+                        .single_line()
+                        .label("Search projects")
+                        .placeholder("Search projects...", muted)
+                        .color(fg)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.dd_query),
+                );
+            let mut dd_list = col().key("dd-list").w_full().gap(2.0).px(6.0).pb(6.0);
+            for ws in rows {
+                let id = ws.id.clone();
+                let is_current = s.active_workspace.as_deref() == Some(ws.id.as_str());
+                let px = s.project_icons.get(&ws.root).and_then(|o| o.as_ref());
+                let mut rowel = row()
+                    .key(format!("dd-ws-{}", ws.id))
+                    .role("button")
+                    .w_full()
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(hover_bg)
+                    .on_press(move |s: &mut State| {
+                        s.select_workspace(Some(id.clone()));
+                    })
+                    .child(workspace_badge(&ws.name, px, dark))
+                    .child(
+                        text(ws.name.clone())
+                            .font(LABEL)
+                            .color(fg)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    );
+                if is_current {
+                    rowel = rowel.child(icon(&ic::CHECK, 13.0).color(muted));
+                }
+                dd_list = dd_list.child(rowel);
+            }
+            if s.workspaces.is_empty() {
+                dd_list = dd_list.child(
+                    el().px(8.0).py(6.0)
+                        .child(text("No workspaces").font(LABEL_SM).color(muted)),
+                );
+            }
+
+            let card = col()
+                .key("ws-dropdown")
+                .w(dw)
+                .max_h(max_h)
+                .radius(10.0)
+                .fill(surface_raised)
+                .border(1.0, border)
+                .clip_soft(10.0)
+                .box_shadow(Shadow {
+                    y: 10.0,
+                    blur: 28.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(if dark { 0.5 } else { 0.2 }),
+                    ..Shadow::default()
+                })
+                .child(dd_search)
+                .child(rule(0.5, border))
+                .child(
+                    col()
+                        .w_full()
+                        .min_h(0.0)
+                        .grow(1.0)
+                        .child(dd_list.scroll(ScrollSpec { stick_bottom: false })),
+                );
+            let scrim = el()
+                .key("dd-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .on_press(|s: &mut State| s.dropdown_anchor = None)
+                .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| s.dropdown_anchor = None);
+            let dy = dy.min((wz[1] - max_h - 8.0).max(8.0));
+            layered = layered.child(scrim).child(card.absolute(dx, dy));
+        }
+    }
+
     layered
 }
 
