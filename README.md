@@ -1,5 +1,7 @@
 # hermes-desk
 
+<p align="center"><img src="assets/icon.png" width="128" alt="hermes-desk icon"></p>
+
 Use a central [Hermes Agent](https://hermes-agent.nousresearch.com/) instance as if it were installed on another machine: a remote workspace mounted on the Hermes side, and a desktop application (Rune) that talks to the same instance it would locally.
 
 The repository is a Rust workspace of four crates:
@@ -128,10 +130,6 @@ cargo test --workspace
 ```
 
 `.github/workflows/check.yml` replays them on every pull request and on `main` (Ubuntu 24.04, Cargo cache and `libghostty-vt` cache). `rust-toolchain.toml` pins the repository's Rust version.
-
-## Author
-
-Nabil Mehdi — [github.com/Bilnaa](https://github.com/Bilnaa)
 
 ## License
 
