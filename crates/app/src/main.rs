@@ -19,10 +19,12 @@ use rune_theme_opencode::icons as ic;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+mod opencode_style;
+
 // OpenCode (Rune) typography & layout constants (opencode-ui/src/widgets.rs, session-view/src/composer/mod.rs, shell/view/sidebar.rs)
 const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
-const LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
-const LABEL_SM: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.02);
+const LABEL: TextStyle = opencode_style::UI_MED;
+const LABEL_SM: TextStyle = opencode_style::UI_SMALL;
 /// OpenCode `settings-row-description`: 13 on 18 at 440 so multi-line descriptions wrap cleanly.
 const ROW_DESC: TextStyle = TextStyle::new(13.0, 440.0).lh(18.0).tracking(-0.04);
 /// OpenCode page header: 15 on 20 at 640 over a 13 on 24 description.
@@ -37,7 +39,8 @@ const KEYCAP: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05);
 const NARROW_TAB: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
 /// OpenCode narrow More rows (`MENU`: 13 / 24 at 440).
 const NARROW_MENU: TextStyle = TextStyle::new(13.0, 440.0).lh(24.0);
-const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
+/// The composer's editor text, exactly as OpenCode sets it (`bubble_font` = BUBBLE 14/21).
+const PROMPT: TextStyle = opencode_style::BUBBLE;
 
 const SIDEBAR_W: f32 = 240.0;
 /// OpenCode `narrow::BREAKPOINT`: below this shell width the sidebar and side region collapse.
@@ -53,7 +56,6 @@ const SIDE_MIN_W: f32 = 320.0;
 /// OpenCode `SESSION_DEFAULT_W`: default chat width, the side region taking the remainder.
 const CHAT_DEFAULT_W: f32 = 600.0;
 const DOCK_MAX_W: f32 = 720.0;
-const COMPOSER_RADIUS: f32 = 10.0;
 const TITLEBAR_H: f32 = 36.0;
 
 /// OpenCode `features/settings` pages exposed by Hermes Desk (real settings only).
@@ -2268,6 +2270,54 @@ fn tool_verb(tool: &str, running: bool) -> String {
     }
 }
 
+/// OpenCode's group activity label (`session-view/src/activity/label.rs`): one clause per kind
+/// of work — verb "Edited / Ran / Explored / Used", then what it touched — joined by ` · `.
+/// The verb is drawn muted, the target in the primary ink, exactly as OpenCode does.
+fn activity_clauses(steps: &[ToolStep]) -> Vec<(&'static str, String)> {
+    let (mut edits, mut shells, mut reads, mut searches, mut others) = (0, 0, 0, 0, 0);
+    for st in steps {
+        let t = st.tool.to_lowercase();
+        if t.contains("edit") || t.contains("patch") || t.contains("write") || t.contains("apply") {
+            edits += 1;
+        } else if t.contains("shell")
+            || t.contains("terminal")
+            || t.contains("exec")
+            || t.contains("bash")
+            || t.contains("command")
+        {
+            shells += 1;
+        } else if t.contains("read") || t.contains("ls") || t.contains("glob") || t.contains("view")
+        {
+            reads += 1;
+        } else if t.contains("search") || t.contains("grep") || t.contains("find") {
+            searches += 1;
+        } else {
+            others += 1;
+        }
+    }
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    // A group of checks that only looked at files is "Explored"; one that changed files leads
+    // with "Edited", as OpenCode's activity label does.
+    if edits > 0 {
+        out.push(("Edited", count(edits, "file", "files")));
+    }
+    if shells > 0 {
+        out.push(("Ran", count(shells, "command", "commands")));
+    }
+    if reads > 0 {
+        out.push(("Explored", count(reads, "file", "files")));
+    }
+    if searches > 0 {
+        out.push(("Explored", count(searches, "search", "searches")));
+    }
+    if others > 0 {
+        out.push(("Used", count(others, "tool", "tools")));
+    }
+    out
+}
+
 /// OpenCode-style inline tool activity row (session-view/src/tools + activity/event_row.rs):
 /// verb in fg (or shimmer while running) + preview in muted + optional duration, no heavy card box.
 fn render_tool_step(key: &str, step: &ToolStep, fg: Color, muted: Color) -> El {
@@ -3552,22 +3602,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             for (i, m) in sess.messages.iter().enumerate() {
                 let is_user = m.role == "You";
                 if is_user {
+                    // OpenCode prompt bubble (`session-view/src/timeline/parts_ui.rs`):
+                    // 14/21 text on `layer-02`, 12 by 8 inside, 10 pt corners, no border,
+                    // at most `min(82% of the column, 570.5)` wide.
                     let bubble = row()
                         .key(format!("msg-{}-{}", sess.key, m.id))
                         .w_full()
                         .justify_end()
                         .child(
-                            el().max_w(560.0)
+                            el().max_w(opencode_style::BUBBLE_MAX)
                                 .shrink()
                                 .min_w(0.0)
-                                .px(14.0)
-                                .py(9.0)
+                                .px(12.0)
+                                .py(8.0)
                                 .radius(10.0)
-                                .fill(surface_raised)
-                                .border(1.0, border)
+                                .fill(k.c.layer_02)
                                 .child(
                                     text(m.content.clone())
-                                        .font(BODY)
+                                        .font(opencode_style::BUBBLE)
                                         .color(fg)
                                         .wrap()
                                         .shrink()
@@ -3585,31 +3637,38 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     if !m.tools.is_empty() || !m.reasoning.is_empty() {
                         let group_key = format!("tg-{}-{}", sess.key, m.id);
                         let collapsed = s.collapsed_tools.contains(&group_key);
-                        let tool_count = m.tools.len();
-                        let summary_label = if tool_count > 0 {
-                            format!(
-                                "Executed {} tool{}",
-                                tool_count,
-                                if tool_count == 1 { "" } else { "s" }
-                            )
-                        } else {
-                            "Thought".to_string()
-                        };
                         let gk = group_key.clone();
-                        let header = row()
+                        let mut header = row()
                             .key(format!("{group_key}-hdr"))
                             .role("button")
                             .cursor(Cursor::Pointer)
-                            .gap(6.0)
+                            .gap(4.0)
                             .py(2.0)
                             .center_y()
                             .on_press(move |s: &mut State| {
                                 if !s.collapsed_tools.remove(&gk) {
                                     s.collapsed_tools.insert(gk.clone());
                                 }
-                            })
-                            .child(text(summary_label).font(LABEL_SM).color(muted))
-                            .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
+                            });
+                        let clauses = activity_clauses(&m.tools);
+                        if clauses.is_empty() {
+                            header = header
+                                .child(text("Thought").font(opencode_style::UI_SMALL).color(muted));
+                        }
+                        for (ci, (verb, target)) in clauses.iter().enumerate() {
+                            if ci > 0 {
+                                header = header
+                                    .child(text(" · ").font(opencode_style::UI_SMALL).color(muted));
+                            }
+                            header = header
+                                .child(text(*verb).font(opencode_style::UI_SMALL).color(muted))
+                                .child(
+                                    text(target.clone())
+                                        .font(opencode_style::UI_SMALL)
+                                        .color(fg),
+                                );
+                        }
+                        header = header.child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
                         block = block.child(header);
                         if !collapsed {
                             let mut inner = col().w_full().gap(4.0).pl(12.0);
@@ -3944,13 +4003,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(composer_ws_btn)
                 .child(action_btn);
 
+            // OpenCode composer surface (`composer/view.rs` `apply_card_surface_in`):
+            // `composer_fill` (layer1 in dark, bg_base in light), 10 pt radius, no border.
             let composer_card = col()
                 .key("composer")
                 .w_full()
-                .max_w(DOCK_MAX_W)
-                .radius(COMPOSER_RADIUS)
-                .fill(surface_raised)
-                .border(1.0, border)
+                .max_w(opencode_style::DOCK_W)
+                .radius(opencode_style::COMPOSER_RADIUS)
+                .fill(if dark { k.c.layer_01 } else { k.c.bg_base })
                 .child(prompt_field)
                 .child(composer_toolbar);
 
@@ -5723,5 +5783,38 @@ mod term_tests {
             TermPaste::Send(t) => assert_eq!(t, "echo hi"),
             TermPaste::Ask => panic!("single line should be sent"),
         }
+    }
+
+    fn step(tool: &str) -> ToolStep {
+        ToolStep {
+            call_id: None,
+            tool: tool.to_string(),
+            preview: String::new(),
+            running: false,
+            duration: 0.0,
+            error: false,
+            interrupted: false,
+        }
+    }
+
+    /// The group label reads like OpenCode's: verb, then what it touched, joined by ` · `.
+    #[test]
+    fn activity_label_matches_opencode_wording() {
+        let steps = vec![
+            step("mcp__hermes_desk__remote_exec"),
+            step("terminal"),
+            step("mcp__hermes_desk__remote_read"),
+        ];
+        assert_eq!(
+            activity_clauses(&steps),
+            vec![
+                ("Ran", "2 commands".to_string()),
+                ("Explored", "1 file".to_string()),
+            ]
+        );
+        assert_eq!(
+            activity_clauses(&[step("patch")]),
+            vec![("Edited", "1 file".to_string())]
+        );
     }
 }
