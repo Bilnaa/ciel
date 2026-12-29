@@ -9,7 +9,7 @@ use hermes_desk_core::executor::Executor;
 use hermes_desk_core::protocol::{ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
     App, AppSpec, Color, Cx, El, Icon, ScrollSpec, Shadow, TextEdit, TextStyle, Tx, Waker,
-    col, el, icon, row, spacer, text, text_input,
+    col, el, icon, row, rule, text, text_input,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::Markdown;
@@ -472,6 +472,81 @@ fn action_row(
     if selected { r.fill(pressed_bg) } else { r }
 }
 
+/// OpenCode `features/settings/src/rows.rs`: section title 12pt above its card.
+fn settings_section(title: &str, fg: Color, card: El) -> El {
+    col().w_full().gap(10.0).child(text(title).font(LABEL).color(fg)).child(card)
+}
+
+/// OpenCode `features/settings/src/rows.rs`: rounded-8 card with 20pt horizontal inset and 0.5pt dividers.
+fn settings_card(key: &str, surface: Color, border: Color, rows: Vec<El>) -> El {
+    let n = rows.len();
+    rows.into_iter().enumerate().fold(
+        col()
+            .key(key)
+            .w_full()
+            .px(20.0)
+            .radius(8.0)
+            .fill(surface)
+            .border(1.0, border),
+        |l, (i, r)| l.child(r).children((i + 1 < n).then(|| rule(0.5, border))),
+    )
+}
+
+/// OpenCode `features/settings/src/rows.rs`: title + description on the left, control vertically centered on the right.
+fn setting_row(
+    key: &str,
+    title: &str,
+    description: &str,
+    fg: Color,
+    muted: Color,
+    control: El,
+) -> El {
+    let copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(text(title).font(LABEL).color(fg))
+        .child(text(description).font(LABEL_SM).color(muted));
+    row()
+        .key(key)
+        .w_full()
+        .gap(20.0)
+        .py(16.0)
+        .center_y()
+        .child(copy)
+        .child(control)
+}
+
+/// Vertically centered compact input field for Settings rows.
+fn settings_input(
+    key: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    fg: Color,
+    muted: Color,
+    bg: Color,
+    border: Color,
+    on_edit: fn(&mut State) -> &mut TextEdit,
+) -> El {
+    row()
+        .w(280.0)
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(
+            text_input(edit, BODY)
+                .key(key)
+                .placeholder(placeholder, muted)
+                .color(fg)
+                .w_full()
+                .on_edit(on_edit),
+        )
+}
+
 /// OpenCode `widgets::submit_button`: 28x28 rounded-md contrast button inside the composer.
 fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
     let a = if live { 1.0 } else { 0.38 };
@@ -497,7 +572,6 @@ fn submit_button(live: bool, dark: bool, fg: Color, bg: Color) -> El {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
     let k = rune_theme_opencode::kit(dark);
-    let brand = rune_theme_opencode::brand(dark);
     let bg = k.c.bg_base;
     let bg_deep = k.c.bg_deep;
     let surface_raised = k.c.surface_raised;
@@ -792,109 +866,187 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(composer_card),
                 )
         }
-        Tab::Settings => col()
-            .grow(1.0)
-            .h_full()
-            .items_center()
-            .px(24.0)
-            .py(28.0)
-            .child(
-                col()
-                    .w_full()
-                    .max_w(560.0)
-                    .gap(14.0)
-                    .child(text("Settings").font(TITLE).color(fg))
-                    .child(text("Hub URL").font(LABEL_SM).color(muted))
-                    .child(
-                        text_input(&s.server_input, BODY)
-                            .key("server-url")
-                            .label("Hub URL")
-                            .placeholder("https://hub.example.com:7792", muted)
-                            .color(fg)
-                            .w_full()
-                            .h(38.0)
-                            .px(12.0)
-                            .radius(6.0)
-                            .fill(surface_raised)
-                            .border(1.0, border)
-                            .on_edit(|s: &mut State| &mut s.server_input),
-                    )
-                    .child(text("Auth Token").font(LABEL_SM).color(muted))
-                    .child(
-                        text_input(&s.token_input, BODY)
-                            .key("token")
-                            .label("Auth Token")
-                            .placeholder("Bearer token", muted)
-                            .color(fg)
-                            .w_full()
-                            .h(38.0)
-                            .px(12.0)
-                            .radius(6.0)
-                            .fill(surface_raised)
-                            .border(1.0, border)
-                            .on_edit(|s: &mut State| &mut s.token_input),
-                    )
-                    .child(text("Local Folder to Mount").font(LABEL_SM).color(muted))
-                    .child(
-                        text_input(&s.mount_input, BODY)
-                            .key("mount-path")
-                            .label("Local Folder")
-                            .placeholder("./project", muted)
-                            .color(fg)
-                            .w_full()
-                            .h(38.0)
-                            .px(12.0)
-                            .radius(6.0)
-                            .fill(surface_raised)
-                            .border(1.0, border)
-                            .on_edit(|s: &mut State| &mut s.mount_input),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .child(
-                                el().key("save-settings")
-                                    .h(32.0)
-                                    .px(14.0)
-                                    .center()
-                                    .radius(6.0)
-                                    .fill(brand)
-                                    .on_press(|s: &mut State| s.save_settings())
-                                    .child(text("Save & Connect").font(LABEL).color(bg)),
-                            )
-                            .child(
-                                el().key("mount-now")
-                                    .h(32.0)
-                                    .px(14.0)
-                                    .center()
-                                    .radius(6.0)
-                                    .fill(surface_raised)
-                                    .border(1.0, border)
-                                    .on_press(|s: &mut State| s.mount_local())
-                                    .child(text("Mount Folder").font(LABEL).color(fg)),
-                            )
-                            .child(spacer())
-                            .child(
-                                el().key("toggle-theme")
-                                    .h(32.0)
-                                    .px(12.0)
-                                    .center()
-                                    .radius(6.0)
-                                    .fill(surface_raised)
-                                    .border(1.0, border)
-                                    .on_press(move |s: &mut State| {
-                                        s.dark_override = Some(!dark);
-                                        s.persist();
-                                    })
-                                    .child(
-                                        text(if dark { "Theme: Dark" } else { "Theme: Light" })
-                                            .font(LABEL_SM)
-                                            .color(muted),
-                                    ),
-                            ),
-                    )
-                    .child(text(s.status.clone()).font(LABEL_SM).color(muted)),
-            ),
+        Tab::Settings => {
+            let theme_seg = |key: &str, label: &str, target: Option<bool>| {
+                let active = s.dark_override == target;
+                el().key(key)
+                    .role("button")
+                    .h(26.0)
+                    .px(10.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(if active { pressed_bg } else { Color::TRANSPARENT })
+                    .hover(if active { Color::TRANSPARENT } else { hover_bg })
+                    .on_press(move |s: &mut State| {
+                        s.dark_override = target;
+                        s.persist();
+                    })
+                    .child(text(label).font(LABEL_SM).color(if active { fg } else { muted }))
+            };
+            let theme_control = row()
+                .gap(2.0)
+                .px(3.0)
+                .py(3.0)
+                .radius(7.0)
+                .fill(bg)
+                .border(1.0, border)
+                .child(theme_seg("theme-sys", "System", None))
+                .child(theme_seg("theme-light", "Light", Some(false)))
+                .child(theme_seg("theme-dark", "Dark", Some(true)));
+
+            let save_btn = el()
+                .key("save-settings")
+                .role("button")
+                .h(30.0)
+                .px(12.0)
+                .center()
+                .radius(6.0)
+                .fill(fg)
+                .hover(fg.alpha(0.88))
+                .on_press(|s: &mut State| s.save_settings())
+                .child(text("Save & Connect").font(LABEL_SM).color(bg));
+
+            let mount_btn = el()
+                .key("mount-now")
+                .role("button")
+                .h(30.0)
+                .px(12.0)
+                .center()
+                .radius(6.0)
+                .fill(bg)
+                .border(1.0, border)
+                .hover(hover_bg)
+                .on_press(|s: &mut State| s.mount_local())
+                .child(text("Mount Folder").font(LABEL_SM).color(fg));
+
+            let conn_card = settings_card(
+                "settings-conn",
+                surface_raised,
+                border,
+                vec![
+                    setting_row(
+                        "row-hub-url",
+                        "Hub URL",
+                        "Endpoint of your remote Hermes Desk hub",
+                        fg,
+                        muted,
+                        settings_input(
+                            "server-url",
+                            &s.server_input,
+                            "https://hub.example.com:7792",
+                            fg,
+                            muted,
+                            bg,
+                            border,
+                            |s| &mut s.server_input,
+                        ),
+                    ),
+                    setting_row(
+                        "row-token",
+                        "Auth Token",
+                        "Bearer token used to authenticate with the hub",
+                        fg,
+                        muted,
+                        settings_input(
+                            "token",
+                            &s.token_input,
+                            "Bearer token",
+                            fg,
+                            muted,
+                            bg,
+                            border,
+                            |s| &mut s.token_input,
+                        ),
+                    ),
+                    setting_row(
+                        "row-status",
+                        "Connection",
+                        &s.status,
+                        fg,
+                        muted,
+                        save_btn,
+                    ),
+                ],
+            );
+
+            let mount_desc = match &s.mounted_id {
+                Some(id) => format!("Active mount: {id}"),
+                None => "Expose a local directory so Hermes can read, edit and run commands".to_string(),
+            };
+            let ws_card = settings_card(
+                "settings-ws",
+                surface_raised,
+                border,
+                vec![
+                    setting_row(
+                        "row-mount-path",
+                        "Folder Path",
+                        "Absolute or relative path on this machine",
+                        fg,
+                        muted,
+                        settings_input(
+                            "mount-path",
+                            &s.mount_input,
+                            "~/dev/project",
+                            fg,
+                            muted,
+                            bg,
+                            border,
+                            |s| &mut s.mount_input,
+                        ),
+                    ),
+                    setting_row(
+                        "row-mount-action",
+                        "Local Mount",
+                        &mount_desc,
+                        fg,
+                        muted,
+                        mount_btn,
+                    ),
+                ],
+            );
+
+            let appearance_card = settings_card(
+                "settings-appearance",
+                surface_raised,
+                border,
+                vec![setting_row(
+                    "row-theme",
+                    "Theme",
+                    "Choose how Hermes Desk matches your desktop",
+                    fg,
+                    muted,
+                    theme_control,
+                )],
+            );
+
+            let page = col()
+                .w_full()
+                .max_w(680.0)
+                .gap(24.0)
+                .py(28.0)
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(text("Settings").font(TITLE).color(fg))
+                        .child(
+                            text("Configure your remote hub connection, local mounts and appearance.")
+                                .font(LABEL_SM)
+                                .color(muted),
+                        ),
+                )
+                .child(settings_section("Connection", fg, conn_card))
+                .child(settings_section("Local Workspace", fg, ws_card))
+                .child(settings_section("Appearance", fg, appearance_card));
+
+            col()
+                .grow(1.0)
+                .h_full()
+                .items_center()
+                .px(28.0)
+                .child(page)
+                .scroll(ScrollSpec { stick_bottom: false })
+        }
     };
 
     let panel_frame = el()
@@ -959,6 +1111,14 @@ fn main() {
             }];
             s.active_session = 0;
             s.status = "1 workspace".to_string();
+        }),
+        ("settings", |s: &mut State| {
+            s.dark_override = Some(true);
+            s.tab = Tab::Settings;
+            s.server_input = TextEdit::new("https://hub.example.com:7792");
+            s.token_input = TextEdit::new("hd_live_••••••••••••••••");
+            s.mount_input = TextEdit::new("~/dev/project");
+            s.status = "Connected · 1 workspace(s)".to_string();
         }),
     ];
     spec.setup = Some(|s: &mut State, waker: Waker| {
