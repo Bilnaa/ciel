@@ -1753,6 +1753,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.active_session = idx;
                 s.tab = Tab::Chat;
             })
+            .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+                s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
+            })
             .child(text(sess.title.clone()).font(LABEL).color(if selected { fg } else { muted }));
         sess_list = sess_list.child(item);
     }
