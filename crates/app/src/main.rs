@@ -2353,9 +2353,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             row()
                                 .key("hero-title")
-                                .w_full()
+                                .max_w_full()
                                 .min_w(0.0)
-                                .justify_center()
                                 .gap(6.0)
                                 .center_y()
                                 .child(text("What should we build in").font(HERO).color(fg).shrink())
@@ -2461,6 +2460,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(msg_list);
 
             col()
+                .w_full()
+                .min_w(0.0)
                 .grow(1.0)
                 .h_full()
                 .child(
