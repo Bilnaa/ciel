@@ -165,6 +165,11 @@ pub fn routes(
     hermes_db: Option<&Path>,
 ) -> Vec<AgentRoute> {
     let base = api_base(hermes_url);
+    // The configured URL may itself name a profile; the others are its siblings, not below it.
+    let server = match base.rsplit_once("/p/") {
+        Some((server, name)) if !name.is_empty() && !name.contains('/') => server,
+        _ => base.as_str(),
+    };
     let configured_dir = hermes_db.and_then(Path::parent);
     let profiles = root.map(discover_profiles).unwrap_or_default();
     let is_configured = |p: &HermesProfile| match configured_dir {
@@ -218,7 +223,7 @@ pub fn routes(
                     AgentStatus::Offline
                 },
             },
-            base: format!("{base}/p/{}", p.name),
+            base: format!("{server}/p/{}", p.name),
             key,
             db: db.is_file().then_some(db),
         });
@@ -267,6 +272,23 @@ pub async fn probe(http: &reqwest::Client, route: &AgentRoute) -> AgentStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ciel init` writes a URL that already names the profile.
+    #[test]
+    fn other_agents_are_not_nested_under_the_configured_profile() {
+        let home = home();
+        let all = routes(
+            Some(&home),
+            "http://127.0.0.1:8642/p/coder/v1/chat/completions",
+            "coder-key",
+            None,
+        );
+        assert_eq!(all[0].info.id, "coder");
+        assert_eq!(all[0].base, "http://127.0.0.1:8642/p/coder");
+        let default = all.iter().find(|a| a.info.id == "default").unwrap();
+        assert_eq!(default.base, "http://127.0.0.1:8642/p/default");
+        std::fs::remove_dir_all(home).ok();
+    }
 
     fn home() -> PathBuf {
         let home = std::env::temp_dir().join(format!("ciel-agents-{}", uuid::Uuid::new_v4()));
