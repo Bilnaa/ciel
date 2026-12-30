@@ -233,6 +233,18 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether a URL points at this machine.
+pub fn is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.host_str().is_some_and(|h| {
+            h == "localhost"
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+    })
+}
+
 /// Asks Hermes whether it serves this agent with this key.
 pub async fn probe(http: &reqwest::Client, route: &AgentRoute) -> AgentStatus {
     if route.key.is_empty() {

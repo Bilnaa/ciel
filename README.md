@@ -49,7 +49,8 @@ Every route requires `Authorization: Bearer <token>` except `/health` and `/pair
 | GET | `/agent/poll` | A mount waits for a tool call from Hermes. |
 | POST | `/agent/heartbeat` | A mount says it is alive while a tool call runs; entries silent for 60 s are dropped. |
 | POST | `/agent/reply` | Reply from the remote executor. |
-| POST | `/chat` | Conversation turn to Hermes, SSE stream (`ChatEvent`). `stream: false` for a plain response. |
+| POST | `/chat` | Conversation turn to Hermes, SSE stream (`ChatEvent`). `stream: false` for a plain response (Build mode only). |
+| POST | `/chat/stop` | Interrupts the round of a session (`session_key`) in Hermes. |
 | GET | `/agents` | Profiles of the Hermes installation, with their description and whether each one can be used. |
 | GET | `/sessions` | Hermes `api_server` sessions (id, title, date, message count). `?agent=<profile>` for another profile. |
 | GET | `/session-title?id=<sid>` | A session's title, as named by Hermes. Takes `agent` too. |
@@ -208,8 +209,17 @@ The mode is chosen for each message:
 | Build | Edits files and runs commands. |
 
 During an Ask or Plan round the hub refuses every write, patch and command on shared folders,
-except from a Build round running at the same time. The lock covers shared folders only: for the
-tools Hermes runs on its own machine, the mode is an instruction to the agent, not a barrier.
+except from a Build round running at the same time. The lock lasts until Hermes reports the run
+as over; the Stop button interrupts the run in Hermes too. Its limits:
+
+- It covers shared folders only. For the tools Hermes runs on its own machine, the mode is an
+  instruction to the agent, not a barrier.
+- The agent is told not to delegate in Ask and Plan. A background subagent it starts anyway can
+  outlive the round, and the lock with it.
+- A command already running when the round starts goes on.
+
+Profiles are listed only when `hermes_url` points at the hub's own machine: their keys are never
+sent to another one.
 
 ## Workspaces
 

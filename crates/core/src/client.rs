@@ -251,6 +251,16 @@ impl HubClient {
             .map(|s| s.to_string()))
     }
 
+    /// Interrupts the round a session has in progress, in Hermes too.
+    pub async fn stop_chat(&self, session_key: &str) -> Result<()> {
+        self.auth(self.http.post(format!("{}/chat/stop", self.base_url)))
+            .json(&json!({ "session_key": session_key }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        Ok(())
+    }
+
     /// Streams a chat round. The round runs on the hub and its events are logged there, so a
     /// connection drop is resumed at the last event received (`/chat/run/{round}?after=N`)
     /// instead of losing the answer — the reconnection behaviour of T3 Connect.

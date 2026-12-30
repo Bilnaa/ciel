@@ -393,11 +393,30 @@ impl Executor {
         };
         cmd.current_dir(cwd)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
-        let output = tokio::time::timeout(Duration::from_secs(timeout_s), cmd.output())
-            .await
-            .map_err(|_| anyhow!("command timed out after {timeout_s}s"))??;
+        let child = cmd.stdin(Stdio::null()).spawn()?;
+        #[cfg(unix)]
+        let group = child.id();
+        let waited =
+            tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output()).await;
+        let Ok(output) = waited else {
+            // The shell dies with `kill_on_drop`; what it started has to go too, or a command
+            // reported as failed keeps changing files.
+            #[cfg(unix)]
+            if let Some(pid) = group {
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+            bail!("command timed out after {timeout_s}s");
+        };
+        let output = output?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -439,6 +458,20 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that timed out is reported as failed, so nothing it started may go on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_command_stops_its_children() {
+        let dir = std::env::temp_dir().join(format!("ciel-kill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec = Executor::new(dir.clone(), false, false).unwrap();
+        let args = json!({"command": "(sleep 2; touch late.txt) & wait", "timeout": 1});
+        assert!(exec.execute("exec", &args).await.is_err());
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert!(!dir.join("late.txt").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[tokio::test]
     async fn test_executor_roundtrip() {

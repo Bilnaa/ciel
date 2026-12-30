@@ -42,9 +42,35 @@ pub struct HubConfig {
 
 struct WorkspaceEntry {
     info: WorkspaceInfo,
-    queue: VecDeque<ToolRequest>,
+    queue: VecDeque<Queued>,
     notify: Arc<Notify>,
     pending: HashMap<String, oneshot::Sender<ToolResponse>>,
+}
+
+/// A tool call waiting for its mount loop, with what it needs to be checked again on delivery.
+struct Queued {
+    req: ToolRequest,
+    grant: Option<String>,
+}
+
+/// Next call to hand to the mount loop. A change accepted before an Ask or Plan round started
+/// must not run during it: it is answered with a refusal instead.
+fn next_request(ws: &mut WorkspaceEntry, rounds: &Rounds) -> Option<ToolRequest> {
+    while let Some(q) = ws.queue.pop_front() {
+        if READ_OPS.contains(&q.req.op.as_str()) || rounds.may_change(q.grant.as_deref()) {
+            return Some(q.req);
+        }
+        if let Some(tx) = ws.pending.remove(&q.req.req_id) {
+            let _ = tx.send(ToolResponse {
+                workspace_id: ws.info.id.clone(),
+                req_id: q.req.req_id,
+                ok: false,
+                data: None,
+                error: Some(READ_ONLY_REFUSAL.to_string()),
+            });
+        }
+    }
+    None
 }
 
 /// Event log of one chat round. The `POST /chat` stream and any `GET /chat/run/{id}?after=N`
@@ -56,19 +82,32 @@ struct ChatRun {
     seq: tokio::sync::watch::Sender<u64>,
     done: std::sync::atomic::AtomicBool,
     finished_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Session key the client sent, which `POST /chat/stop` names.
+    session_key: String,
+    stop: std::sync::Mutex<StopState>,
+}
+
+/// Stopping a round, including one Hermes has not given a run id yet.
+#[derive(Default)]
+struct StopState {
+    asked: bool,
+    /// The Hermes run while it is going.
+    run: Option<(AgentRoute, String)>,
 }
 
 /// How long a finished round stays resumable.
 const RUN_TTL: Duration = Duration::from_secs(300);
 
 impl ChatRun {
-    fn new() -> Arc<Self> {
+    fn new(session_key: &str) -> Arc<Self> {
         let (seq, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             events: std::sync::Mutex::new(Vec::new()),
             seq,
             done: std::sync::atomic::AtomicBool::new(false),
             finished_at: std::sync::Mutex::new(None),
+            session_key: session_key.to_string(),
+            stop: std::sync::Mutex::default(),
         })
     }
 
@@ -145,10 +184,21 @@ impl Drop for FinishOnDrop {
     }
 }
 
+/// Asks Hermes to interrupt a run.
+async fn stop_run(http: &reqwest::Client, route: &AgentRoute, run_id: &str) {
+    let _ = http
+        .post(format!("{}/v1/runs/{run_id}/stop", route.base))
+        .bearer_auth(&route.key)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+}
+
 /// Waits until Hermes reports the run as over. The event stream can break while the agent keeps
-/// working, and a read-only round must stay read-only until then. Gives up after an hour.
+/// working, and a read-only round must stay read-only until then. A run still going after an
+/// hour is asked to stop, and waited for all the same.
 async fn wait_run_end(http: &reqwest::Client, route: &AgentRoute, run_id: &str) {
-    for _ in 0..1800 {
+    for poll in 1u32.. {
         let sent = http
             .get(format!("{}/v1/runs/{run_id}", route.base))
             .bearer_auth(&route.key)
@@ -156,7 +206,8 @@ async fn wait_run_end(http: &reqwest::Client, route: &AgentRoute, run_id: &str) 
             .send()
             .await;
         if let Ok(resp) = sent {
-            if resp.status().is_client_error() {
+            // Only 404 means the run is gone; a refused key says nothing about it.
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return;
             }
             let v: Value = resp.json().await.unwrap_or_default();
@@ -166,6 +217,9 @@ async fn wait_run_end(http: &reqwest::Client, route: &AgentRoute, run_id: &str) 
             ) {
                 return;
             }
+        }
+        if poll % 1800 == 0 {
+            stop_run(http, route, run_id).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -308,18 +362,30 @@ impl HubState {
     }
 
     /// Read from disk each time: a profile added to Hermes needs no hub restart.
-    fn agent_routes(&self) -> Vec<AgentRoute> {
-        agents::routes(
-            self.cfg.hermes_home.as_deref(),
-            &self.cfg.hermes_url,
-            &self.cfg.hermes_key,
-            self.cfg.hermes_db.as_deref(),
-        )
+    async fn agent_routes(self: &Arc<Self>) -> Vec<AgentRoute> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg = &state.cfg;
+            // The profiles on this disk are only those of a Hermes running here. Their keys
+            // must not be sent to another machine.
+            let home = cfg
+                .hermes_home
+                .as_deref()
+                .filter(|_| agents::is_loopback(&cfg.hermes_url));
+            agents::routes(
+                home,
+                &cfg.hermes_url,
+                &cfg.hermes_key,
+                cfg.hermes_db.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// `None` = the configured profile.
-    fn agent_route(&self, id: Option<&str>) -> Option<AgentRoute> {
-        let mut all = self.agent_routes().into_iter();
+    async fn agent_route(self: &Arc<Self>, id: Option<&str>) -> Option<AgentRoute> {
+        let mut all = self.agent_routes().await.into_iter();
         match id.filter(|i| !i.is_empty()) {
             Some(id) => all.find(|a| a.info.id == id),
             None => all.next(),
@@ -358,6 +424,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/agent/reply", post(agent_reply))
         .route("/chat", post(chat_endpoint))
         .route("/chat/run/{run_id}", get(chat_run))
+        .route("/chat/stop", post(chat_stop))
         .route("/agents", get(list_agents))
         .route("/sessions", get(list_sessions))
         .route("/session-title", get(session_title))
@@ -445,7 +512,7 @@ async fn list_agents(State(state): State<Arc<HubState>>, headers: HeaderMap) -> 
         )
             .into_response();
     }
-    let probes = state.agent_routes().into_iter().map(|route| {
+    let probes = state.agent_routes().await.into_iter().map(|route| {
         let state = state.clone();
         async move {
             let status = if state.cfg.echo_mode {
@@ -726,7 +793,7 @@ async fn agent_poll(
                 .into_response();
         };
         ws.info.last_seen = now_secs();
-        if let Some(req) = ws.queue.pop_front() {
+        if let Some(req) = next_request(ws, &state.rounds) {
             return Json(json!({"ok": true, "request": req})).into_response();
         }
         ws.notify.clone()
@@ -742,7 +809,7 @@ async fn agent_poll(
             .into_response();
     };
     ws.info.last_seen = now_secs();
-    if let Some(req) = ws.queue.pop_front() {
+    if let Some(req) = next_request(ws, &state.rounds) {
         Json(json!({"ok": true, "request": req})).into_response()
     } else {
         StatusCode::NO_CONTENT.into_response()
@@ -788,12 +855,12 @@ async fn call_workspace(
         )
             .into_response();
     }
-    let grant = req.args.as_object_mut().and_then(|a| a.remove("grant"));
-    if !READ_OPS.contains(&req.op.as_str())
-        && !state
-            .rounds
-            .may_change(grant.as_ref().and_then(Value::as_str))
-    {
+    let grant = req
+        .args
+        .as_object_mut()
+        .and_then(|a| a.remove("grant"))
+        .and_then(|g| g.as_str().map(String::from));
+    if !READ_OPS.contains(&req.op.as_str()) && !state.rounds.may_change(grant.as_deref()) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"ok": false, "error": READ_ONLY_REFUSAL})),
@@ -813,10 +880,13 @@ async fn call_workspace(
                 .into_response();
         };
         ws.pending.insert(req_id.clone(), tx);
-        ws.queue.push_back(ToolRequest {
-            req_id: req_id.clone(),
-            op: req.op,
-            args: req.args,
+        ws.queue.push_back(Queued {
+            req: ToolRequest {
+                req_id: req_id.clone(),
+                op: req.op,
+                args: req.args,
+            },
+            grant,
         });
         ws.notify.notify_one();
     }
@@ -833,6 +903,8 @@ async fn call_workspace(
             let mut map = state.workspaces.lock().await;
             if let Some(ws) = map.get_mut(&ws_id) {
                 ws.pending.remove(&req_id);
+                // Reported as failed: it must not run later.
+                ws.queue.retain(|q| q.req.req_id != req_id);
             }
             (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -866,14 +938,16 @@ fn mode_instructions(mode: ChatMode, grant: &str) -> String {
         ChatMode::Ask => "Mode: ASK, for this turn only. Answer the question. Read whatever you \
             need, but change nothing, on the user's machine or anywhere else: no file edits, no \
             commands with side effects, no commits, no messages sent. remote_write, remote_patch \
-            and remote_exec are refused in this mode; do not look for a way around it."
+            and remote_exec are refused in this mode; do not look for a way around it. Do not \
+            delegate to subagents or schedule anything: that work would outlive this turn."
             .to_string(),
         ChatMode::Plan => "Mode: PLAN, for this turn only. Read whatever you need, then reply \
             with an implementation plan: goal, approach, ordered steps naming exact files, how \
             to check the result, risks. Put the plan in your reply, not in a file. Change \
             nothing, on the user's machine or anywhere else, and do not start the work. \
             remote_write, remote_patch and remote_exec are refused in this mode; do not look for \
-            a way around it. If the request is too vague to plan, ask one short question instead."
+            a way around it. Do not delegate to subagents or schedule anything: that work \
+            would outlive this turn. If the request is too vague to plan, ask one short question instead."
             .to_string(),
         ChatMode::Build => format!(
             "Mode: BUILD, for this turn. You may edit files and run commands. Pass grant='{grant}' \
@@ -907,7 +981,8 @@ async fn chat_endpoint(
         .clone()
         .or_else(|| req.workspace_id.clone())
         .unwrap_or_else(|| "default".to_string());
-    let Some(route) = state.agent_route(req.agent.as_deref()) else {
+    let client_key = session_key.clone();
+    let Some(route) = state.agent_route(req.agent.as_deref()).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -926,6 +1001,14 @@ async fn chat_endpoint(
     } else {
         format!("{}:{session_key}", route.info.id)
     };
+    if req.mode.read_only() && !req.stream && !state.cfg.echo_mode {
+        // Without a run id the hub cannot tell when the agent is done, so cannot hold the lock.
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Ask and Plan modes need \"stream\": true"})),
+        )
+            .into_response();
+    }
     let round_guard = state.rounds.start(req.mode);
     let context = format!(
         "{}\n\n{}",
@@ -941,7 +1024,7 @@ async fn chat_endpoint(
             .unwrap_or_else(|| format!("echo-{session_key}"));
         if req.stream {
             let round_id = uuid::Uuid::new_v4().to_string();
-            let round = ChatRun::new();
+            let round = ChatRun::new(&client_key);
             round.push(&ChatEvent::Delta {
                 content: reply.clone(),
             });
@@ -1039,7 +1122,7 @@ async fn chat_endpoint(
         // The round gets an id up front: the client sends it back to /chat/run/{id} to resume
         // the stream after a drop, and this first stream is just an early subscriber.
         let round_id = uuid::Uuid::new_v4().to_string();
-        let round = ChatRun::new();
+        let round = ChatRun::new(&client_key);
         {
             let mut chats = state.chats.lock().await;
             prune_runs(&mut chats);
@@ -1113,11 +1196,20 @@ async fn chat_endpoint(
                 log.push(&ev);
                 return;
             }
+            let stop_now = {
+                let mut stop = log.stop.lock().unwrap();
+                stop.run = Some((route.clone(), run_id.clone()));
+                stop.asked
+            };
+            if stop_now {
+                stop_run(&state_clone.http, &route, &run_id).await;
+            }
             let events_url = format!("{base}/v1/runs/{run_id}/events");
             let resp = match state_clone
                 .http
                 .get(&events_url)
                 .bearer_auth(&route.key)
+                .timeout(Duration::from_secs(6 * 3600))
                 .send()
                 .await
             {
@@ -1129,6 +1221,7 @@ async fn chat_endpoint(
                     log.push(&ev);
                     log.finish();
                     wait_run_end(&state_clone.http, &route, &run_id).await;
+                    log.stop.lock().unwrap().run = None;
                     return;
                 }
             };
@@ -1141,12 +1234,15 @@ async fn chat_endpoint(
                 log.push(&ev);
                 log.finish();
                 wait_run_end(&state_clone.http, &route, &run_id).await;
+                log.stop.lock().unwrap().run = None;
                 return;
             }
             let mut full_reply = String::new();
             let mut input_tokens: u64 = 0;
             let mut output_tokens: u64 = 0;
             let mut buf = String::new();
+            // Why the answer is not whole, unless Hermes says the run completed or failed.
+            let mut cut = Some("the connection to Hermes was lost before the end of the answer");
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let Ok(bytes) = chunk else { break };
@@ -1199,11 +1295,17 @@ async fn chat_endpoint(
                                 })
                             }
                         }
+                        "run.cancelled" | "run.interrupted" => {
+                            cut = Some("the round was stopped");
+                            None
+                        }
                         "run.failed" => {
+                            cut = None;
                             let err = v["error"].as_str().unwrap_or("run failed").to_string();
                             Some(ChatEvent::Error { error: err })
                         }
                         "run.completed" => {
+                            cut = None;
                             if full_reply.is_empty() {
                                 if let Some(out) = v["output"].as_str() {
                                     full_reply.push_str(out);
@@ -1222,6 +1324,11 @@ async fn chat_endpoint(
                     }
                 }
             }
+            if let Some(error) = cut {
+                log.push(&ChatEvent::Error {
+                    error: error.to_string(),
+                });
+            }
             let done = ChatEvent::Done {
                 session_id: new_sid,
                 reply: full_reply,
@@ -1231,6 +1338,7 @@ async fn chat_endpoint(
             log.push(&done);
             log.finish();
             wait_run_end(&state_clone.http, &route, &run_id).await;
+            log.stop.lock().unwrap().run = None;
         });
         with_round_header(sse_from_run(round.clone(), 0), &round_id)
     }
@@ -1266,6 +1374,46 @@ async fn chat_run(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct StopReq {
+    session_key: String,
+}
+
+/// Interrupts the rounds of a session in Hermes. Dropping the stream alone leaves the agent at
+/// work, and an Ask or Plan round locking the folders.
+async fn chat_stop(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<StopReq>,
+) -> Response {
+    if !state.check_auth(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let runs: Vec<_> = state
+        .chats
+        .lock()
+        .await
+        .values()
+        .filter(|r| r.session_key == req.session_key)
+        .cloned()
+        .collect();
+    for run in runs {
+        let target = {
+            let mut stop = run.stop.lock().unwrap();
+            stop.asked = true;
+            stop.run.clone()
+        };
+        if let Some((route, id)) = target {
+            stop_run(&state.http, &route, &id).await;
+        }
+    }
+    Json(json!({"ok": true})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1395,7 +1543,11 @@ async fn list_sessions(
         )
             .into_response();
     }
-    let Some(db_path) = state.agent_route(q.agent.as_deref()).and_then(|a| a.db) else {
+    let Some(db_path) = state
+        .agent_route(q.agent.as_deref())
+        .await
+        .and_then(|a| a.db)
+    else {
         return Json(json!({"ok": true, "sessions": []})).into_response();
     };
     if !db_path.is_file() {
@@ -1443,7 +1595,11 @@ async fn session_title(
         )
             .into_response();
     }
-    let Some(db_path) = state.agent_route(q.agent.as_deref()).and_then(|a| a.db) else {
+    let Some(db_path) = state
+        .agent_route(q.agent.as_deref())
+        .await
+        .and_then(|a| a.db)
+    else {
         return Json(json!({"ok": true, "title": null})).into_response();
     };
     if !db_path.is_file() {

@@ -154,6 +154,9 @@ struct Message {
     /// Mode the round ran in; a finished Plan answer offers to carry the plan out.
     #[serde(default)]
     mode: ChatMode,
+    /// Hermes finished the answer: not stopped, failed or cut short.
+    #[serde(default)]
+    complete: bool,
 }
 
 fn now_ts() -> i64 {
@@ -357,7 +360,10 @@ enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
     /// `None` = the hub predates agents and modes.
-    Agents(Result<Option<Vec<AgentInfo>>, String>),
+    Agents {
+        hub: String,
+        res: Result<Option<Vec<AgentInfo>>, String>,
+    },
     ChatDelta(String),
     ToolStart {
         call_id: Option<String>,
@@ -1060,6 +1066,14 @@ enum ObField {
     Folder,
 }
 
+/// A prompt written while another round was running, with everything it was written for.
+struct QueuedPrompt {
+    session: String,
+    workspace: Option<String>,
+    prompt: String,
+    mode: ChatMode,
+}
+
 /// First-run onboarding: the screens a fresh install shows instead of the chat.
 struct Onboarding {
     /// 1 = hub address + pairing code, 2 = folder to share with Hermes, 3 = agents to use
@@ -1192,16 +1206,23 @@ struct State {
     mount_stops: Vec<watch::Sender<bool>>,
     sessions: Vec<SessionRecord>,
     active_session: usize,
-    prompt_queue: VecDeque<(String, ChatMode)>,
+    prompt_queue: VecDeque<QueuedPrompt>,
     /// Agents of the Hermes installation, as the hub last listed them.
     agents: Vec<AgentInfo>,
     /// Whether the hub knows agents and enforces modes; `None` until it answered.
     agents_supported: Option<bool>,
+    /// Hub address the two fields above came from: they say nothing about another one.
+    agents_hub: String,
+    agents_loading: bool,
     agents_error: String,
     enabled_agents: Option<Vec<String>>,
     last_agent: Option<String>,
     streaming: bool,
     stream_abort: Option<tokio::task::AbortHandle>,
+    /// Session the running round belongs to, which need not be the open one.
+    stream_key: Option<String>,
+    /// Folders being announced again after a launch: they do not become the active one.
+    remounting: std::collections::HashSet<String>,
     stream_started: Option<std::time::Instant>,
     collapsed_tools: std::collections::HashSet<String>,
     project_icons: std::collections::HashMap<String, Option<rune::Pixels>>,
@@ -1413,6 +1434,10 @@ impl State {
             prompt_queue: VecDeque::new(),
             agents: Vec::new(),
             agents_supported: None,
+            agents_hub: String::new(),
+            agents_loading: false,
+            remounting: std::collections::HashSet::new(),
+            stream_key: None,
             agents_error: String::new(),
             enabled_agents: saved.enabled_agents,
             last_agent: saved.last_agent,
@@ -1481,15 +1506,27 @@ impl State {
         st
     }
 
+    fn hub_address(&self) -> &str {
+        self.server_input.text.trim()
+    }
+
+    /// Whether the hub now configured enforces modes; `None` until it said so itself.
+    fn modes_supported(&self) -> Option<bool> {
+        self.agents_supported
+            .filter(|_| self.agents_hub == self.hub_address())
+    }
+
     fn refresh_agents(&mut self) {
         let Some(client) = self.client() else {
             return;
         };
+        let hub = self.hub_address().to_string();
+        self.agents_loading = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
             let res = client.list_agents().await.map_err(|e| e.to_string());
-            let _ = tx.send(UiEvent::Agents(res));
+            let _ = tx.send(UiEvent::Agents { hub, res });
             if let Ok(g) = waker.lock() {
                 if let Some(w) = g.as_ref() {
                     w();
@@ -1502,9 +1539,28 @@ impl State {
         offered_agents(&self.agents, self.enabled_agents.as_deref())
     }
 
+    /// Agent a session talks to; `None` = the hub's own. Until its first message a session
+    /// follows the user's choice, which may be known only after it was created.
+    fn agent_of(&self, sess: &SessionRecord) -> Option<String> {
+        if sess.agent.is_some() || !sess.messages.is_empty() {
+            return sess.agent.clone();
+        }
+        let offered = self.offered_agents();
+        if offered.is_empty() {
+            return self.last_agent.clone();
+        }
+        let last = self.last_agent.as_deref();
+        offered
+            .iter()
+            .find(|a| Some(a.id.as_str()) == last)
+            .or_else(|| offered.iter().find(|a| a.is_default))
+            .or_else(|| offered.first())
+            .map(|a| a.id.clone())
+    }
+
     /// Agent of the open session, by name.
     fn current_agent_name(&self) -> String {
-        self.current_session().agent.clone().unwrap_or_else(|| {
+        self.agent_of(self.current_session()).unwrap_or_else(|| {
             self.agents
                 .iter()
                 .find(|a| a.is_default)
@@ -1535,12 +1591,7 @@ impl State {
             return;
         }
         if !self.current_session().messages.is_empty() {
-            if self.streaming {
-                return;
-            }
-            let mode = self.current_session().mode;
             self.create_session();
-            self.current_session_mut().mode = mode;
         }
         self.current_session_mut().agent = Some(id.to_string());
         self.last_agent = Some(id.to_string());
@@ -1553,11 +1604,31 @@ impl State {
         self.persist();
     }
 
+    /// Index of the session a round is running in.
+    fn streaming_idx(&self) -> Option<usize> {
+        let key = self.stream_key.as_deref().filter(|_| self.streaming)?;
+        self.sessions.iter().position(|s| s.key == key)
+    }
+
+    /// Whether the round in progress is the open session's.
+    fn streaming_here(&self) -> bool {
+        self.streaming_idx() == Some(self.active_session)
+    }
+
+    /// Answer being written, wherever the user is now; `None` once its session was closed.
+    fn stream_message(&mut self) -> Option<&mut Message> {
+        let idx = self.streaming_idx()?;
+        self.sessions[idx].messages.last_mut()
+    }
+
     /// Whether the open session ends on a plan the user can have carried out.
     fn plan_ready(&self) -> bool {
         !self.streaming
             && self.current_session().messages.last().is_some_and(|m| {
-                m.role == "Hermes" && m.mode == ChatMode::Plan && !m.content.trim().is_empty()
+                m.role == "Hermes"
+                    && m.mode == ChatMode::Plan
+                    && m.complete
+                    && !m.content.trim().is_empty()
             })
     }
 
@@ -1565,8 +1636,49 @@ impl State {
         if !self.plan_ready() {
             return;
         }
-        self.current_session_mut().mode = ChatMode::Build;
-        self.dispatch_prompt("Carry out the plan above.".to_string(), ChatMode::Build);
+        let sess = self.current_session_mut();
+        sess.mode = ChatMode::Build;
+        // The folder the plan is about, whatever else was opened since.
+        let (session, workspace) = (sess.key.clone(), sess.workspace_id.clone());
+        self.active_workspace = workspace.clone();
+        self.dispatch_prompt(QueuedPrompt {
+            session,
+            workspace,
+            prompt: "Carry out the plan above.".to_string(),
+            mode: ChatMode::Build,
+        });
+    }
+
+    /// Why a prompt cannot go out in this mode now. An older hub would silently run an Ask or
+    /// Plan prompt with every right.
+    fn mode_refusal(&self, mode: ChatMode) -> Option<String> {
+        if !mode.read_only() || self.modes_supported() == Some(true) {
+            return None;
+        }
+        let label = mode.label();
+        Some(if self.modes_supported() == Some(false) {
+            format!("Error: this hub is too old for {label} mode. Update Ciel on the Hermes machine, or switch to Build.")
+        } else if self.agents_error.is_empty() {
+            format!("Checking that the hub supports {label} mode. Send again in a moment.")
+        } else {
+            format!("Error: the hub did not answer: {}", self.agents_error)
+        })
+    }
+
+    /// Sends the next queued prompt, if the hub can take it.
+    fn drain_queue(&mut self) {
+        while !self.streaming {
+            let Some(next) = self.prompt_queue.front() else {
+                return;
+            };
+            if let Some(why) = self.mode_refusal(next.mode) {
+                self.status = why;
+                return;
+            }
+            if let Some(next) = self.prompt_queue.pop_front() {
+                self.dispatch_prompt(next);
+            }
+        }
     }
 
     /// Announces again every workspace the previous run had mounted, keeping its id so the
@@ -1591,6 +1703,7 @@ impl State {
                 no_exec: ws.no_exec,
                 folders: Vec::new(),
             };
+            self.remounting.insert(ws.id.clone());
             self.start_mount(req, executor);
         }
     }
@@ -1645,11 +1758,10 @@ impl State {
     /// that many days settles itself. A run in progress keeps its session, and a session with
     /// auto-settle turned off is left alone.
     fn auto_settle_sessions(&mut self, now: i64) -> bool {
-        let active = self.active_session;
-        let streaming = self.streaming;
+        let busy = self.streaming_idx();
         let mut changed = false;
         for (idx, sess) in self.sessions.iter_mut().enumerate() {
-            if auto_settle_due(sess, now, self.auto_settle_days, streaming && idx == active) {
+            if auto_settle_due(sess, now, self.auto_settle_days, busy == Some(idx)) {
                 sess.settled_at = Some(now);
                 changed = true;
             }
@@ -1702,15 +1814,14 @@ impl State {
     /// Settle sessions (T3 Code's `thread.settle`): they leave the active list for the
     /// Settled shelf. A run in progress keeps its session, and an undo is offered.
     fn settle_sessions(&mut self, idxs: &[usize], now: i64) {
-        let active = self.active_session;
-        let streaming = self.streaming;
+        let busy = self.streaming_idx();
         let mut prev = Vec::new();
         let mut single = String::new();
         for &idx in idxs {
             let Some(sess) = self.sessions.get_mut(idx) else {
                 continue;
             };
-            if sess.settled_at.is_some() || (streaming && idx == active) {
+            if sess.settled_at.is_some() || busy == Some(idx) {
                 continue;
             }
             single = sess.title.clone();
@@ -1732,7 +1843,10 @@ impl State {
     fn settle_and_advance(&mut self) {
         let now = now_ts();
         let idx = self.active_session;
-        if idx >= self.sessions.len() || self.streaming || self.sessions[idx].settled_at.is_some() {
+        if idx >= self.sessions.len()
+            || self.streaming_here()
+            || self.sessions[idx].settled_at.is_some()
+        {
             return;
         }
         self.settle_sessions(&[idx], now);
@@ -1756,15 +1870,14 @@ impl State {
     }
 
     fn snooze_sessions(&mut self, idxs: &[usize], until: i64) {
-        let active = self.active_session;
-        let streaming = self.streaming;
+        let busy = self.streaming_idx();
         let mut prev = Vec::new();
         let mut single = String::new();
         for &idx in idxs {
             let Some(sess) = self.sessions.get_mut(idx) else {
                 continue;
             };
-            if sess.settled_at.is_some() || (streaming && idx == active) {
+            if sess.settled_at.is_some() || busy == Some(idx) {
                 continue;
             }
             single = sess.title.clone();
@@ -1832,10 +1945,7 @@ impl State {
     fn create_session_in(&mut self, workspace_id: Option<String>) {
         self.active_workspace = workspace_id.clone();
         let mut rec = new_session_record(workspace_id);
-        rec.agent = self
-            .last_agent
-            .clone()
-            .filter(|id| self.offered_agents().iter().any(|a| &a.id == id));
+        rec.mode = self.current_session().mode;
         self.sessions.insert(0, rec);
         self.active_session = 0;
         self.tab = Tab::Chat;
@@ -2076,6 +2186,9 @@ impl State {
         if self.sessions.len() <= 1 || idx >= self.sessions.len() {
             return;
         }
+        if self.streaming_idx() == Some(idx) {
+            self.stop_streaming();
+        }
         self.sessions.remove(idx);
         self.selected_sessions.clear();
         self.selection_anchor = None;
@@ -2102,6 +2215,9 @@ impl State {
             to_remove.pop();
         }
         for idx in to_remove.into_iter().rev() {
+            if self.streaming_idx() == Some(idx) {
+                self.stop_streaming();
+            }
             self.sessions.remove(idx);
         }
         self.selected_sessions.clear();
@@ -2230,7 +2346,7 @@ impl State {
 
     /// After the folder step: choose the agents when there is a choice, else straight to the chat.
     fn onboarding_after_folder(&mut self, mounted: Option<String>) {
-        if self.agents.len() > 1 {
+        if self.agents.len() > 1 || self.modes_supported().is_none() {
             if let Some(ob) = self.onboarding.as_mut() {
                 ob.step = 3;
                 ob.busy = false;
@@ -2393,7 +2509,7 @@ impl State {
             return true;
         }
         if !self.picker_open {
-            if ev.key == Key::Escape && self.streaming {
+            if ev.key == Key::Escape && self.streaming_here() {
                 self.stop_streaming();
                 return true;
             }
@@ -2700,57 +2816,75 @@ impl State {
         if prompt.is_empty() {
             return;
         }
+        let sess = self.current_session();
+        let (session, mode) = (sess.key.clone(), sess.mode);
+        if let Some(why) = self.mode_refusal(mode) {
+            self.status = why;
+            self.refresh_agents();
+            return;
+        }
         self.prompt_input = TextEdit::new("");
+        let item = QueuedPrompt {
+            session,
+            workspace: self.active_workspace.clone(),
+            prompt,
+            mode,
+        };
         if self.streaming {
-            let mode = self.current_session().mode;
-            self.prompt_queue.push_back((prompt, mode));
+            self.prompt_queue.push_back(item);
             self.status = format!("Queued ({})", self.prompt_queue.len());
             return;
         }
-        let mode = self.current_session().mode;
-        self.dispatch_prompt(prompt, mode);
+        self.dispatch_prompt(item);
     }
 
+    /// Stops the round in progress, in Hermes too, and drops what its session had queued.
     fn stop_streaming(&mut self) {
         if let Some(handle) = self.stream_abort.take() {
             handle.abort();
         }
+        if let Some(key) = self.stream_key.take() {
+            self.prompt_queue.retain(|q| q.session != key);
+            if let Some(client) = self.client() {
+                self.rt.spawn(async move {
+                    let _ = client.stop_chat(&key).await;
+                });
+            }
+        }
         self.streaming = false;
-        self.prompt_queue.clear();
         self.status = "Stopped".to_string();
         self.persist();
+        self.drain_queue();
     }
 
-    fn dispatch_prompt(&mut self, prompt: String, mode: ChatMode) {
+    fn dispatch_prompt(&mut self, item: QueuedPrompt) {
+        let QueuedPrompt {
+            session,
+            workspace: ws,
+            prompt,
+            mode,
+        } = item;
         let Some(client) = self.client() else {
             self.status = "Configure server URL in Settings".to_string();
             return;
         };
-        // An older hub would silently run an Ask or Plan prompt with every right.
-        if mode.read_only() && self.agents_supported != Some(true) {
-            self.status = format!(
-                "Error: the hub has not confirmed it supports {} mode. Update Ciel on the Hermes machine if this persists.",
-                mode.label()
-            );
-            if self.prompt_input.text.is_empty() {
-                self.prompt_input = TextEdit::new(&prompt);
-            }
-            self.refresh_agents();
+        let Some(idx) = self.sessions.iter().position(|s| s.key == session) else {
             return;
-        }
-        let ws = self.active_workspace.clone();
-        let (session_key, session_id, agent) = {
-            let sess = self.current_session_mut();
+        };
+        let agent = self.agent_of(&self.sessions[idx]);
+        let (session_key, session_id) = {
+            let sess = &mut self.sessions[idx];
+            sess.agent = agent.clone();
             if sess.messages.is_empty() {
                 sess.title = prompt.chars().take(34).collect();
                 sess.updated_at = now_ts();
             }
             sess.workspace_id = ws.clone();
             let next_id = sess.messages.len();
-            sess.messages.push(Message {
-                id: next_id,
-                role: "You".to_string(),
-                content: prompt.clone(),
+            let message = |id: usize, role: &str, content: String| Message {
+                id,
+                role: role.to_string(),
+                content,
                 media: Vec::new(),
                 tools: Vec::new(),
                 reasoning: String::new(),
@@ -2758,25 +2892,14 @@ impl State {
                 output_tokens: 0,
                 input_tokens: 0,
                 mode,
-            });
-            sess.messages.push(Message {
-                id: next_id + 1,
-                role: "Hermes".to_string(),
-                content: String::new(),
-                media: Vec::new(),
-                tools: Vec::new(),
-                reasoning: String::new(),
-                duration_s: 0.0,
-                output_tokens: 0,
-                input_tokens: 0,
-                mode,
-            });
-            (
-                sess.key.clone(),
-                sess.session_id.clone(),
-                sess.agent.clone(),
-            )
+                complete: false,
+            };
+            sess.messages.push(message(next_id, "You", prompt.clone()));
+            sess.messages
+                .push(message(next_id + 1, "Hermes", String::new()));
+            (sess.key.clone(), sess.session_id.clone())
         };
+        self.stream_key = Some(session_key.clone());
         self.streaming = true;
         self.stream_started = Some(std::time::Instant::now());
         self.status = "Thinking".to_string();
@@ -2796,6 +2919,7 @@ impl State {
         let handle = self.rt.spawn(async move {
             let mut done_in = 0u64;
             let mut done_out = 0u64;
+            let mut failed = false;
             let res = client
                 .chat_stream(&req, |ev| match ev {
                     ChatEvent::Delta { content } => {
@@ -2851,6 +2975,7 @@ impl State {
                         }
                     }
                     ChatEvent::Error { error } => {
+                        failed = true;
                         let _ = tx.send(UiEvent::ChatError(error));
                     }
                     ChatEvent::Reconnecting { attempt, max } => {
@@ -2872,6 +2997,8 @@ impl State {
                 })
                 .await;
             match res {
+                // Already reported, and over.
+                _ if failed => {}
                 Ok(sid) => {
                     let _ = tx.send(UiEvent::ChatDone {
                         session_id: sid,
@@ -3035,12 +3162,30 @@ impl State {
                 UiEvent::Workspaces(Err(e)) => {
                     self.status = format!("Hub error: {e}");
                 }
-                UiEvent::Agents(Ok(list)) => {
-                    self.agents_supported = Some(list.is_some());
-                    self.agents = list.unwrap_or_default();
-                    self.agents_error.clear();
+                // An answer from a hub that is no longer the configured one.
+                UiEvent::Agents { hub, .. } if hub != self.hub_address() => {}
+                UiEvent::Agents { hub, res } => {
+                    self.agents_loading = false;
+                    match res {
+                        Ok(list) => {
+                            self.agents_supported = Some(list.is_some());
+                            self.agents = list.unwrap_or_default();
+                            self.agents_hub = hub;
+                            self.agents_error.clear();
+                            let waiting = self.onboarding.as_ref().is_some_and(|o| o.step == 3);
+                            if waiting && self.agents.len() < 2 {
+                                self.onboarding_next();
+                            }
+                            self.drain_queue();
+                        }
+                        Err(e) => {
+                            if self.agents_hub != hub {
+                                self.agents.clear();
+                            }
+                            self.agents_error = e;
+                        }
+                    }
                 }
-                UiEvent::Agents(Err(e)) => self.agents_error = e,
                 UiEvent::Paired(Ok((url, token))) => {
                     let mut cfg = Config::load().unwrap_or_default();
                     cfg.server_url = url.clone();
@@ -3096,7 +3241,9 @@ impl State {
                         .is_some_and(|ob| ob.step == 2 && ob.busy);
                     let mounted_ws_id = ws.id.clone();
                     self.mounted_id = Some(ws.id.clone());
-                    self.active_workspace = Some(ws.id.clone());
+                    if !self.remounting.remove(&ws.id) {
+                        self.active_workspace = Some(ws.id.clone());
+                    }
                     self.status = format!("Mounted {}", ws.name);
                     if !self.project_icons.contains_key(&ws.root) {
                         let px = load_project_pixels(&ws.root);
@@ -3120,7 +3267,7 @@ impl State {
                     }
                 }
                 UiEvent::ChatDelta(chunk) => {
-                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                    if let Some(last) = self.stream_message() {
                         last.content.push_str(&chunk);
                     }
                     self.status = "Writing".to_string();
@@ -3131,7 +3278,7 @@ impl State {
                     preview,
                 } => {
                     self.status = tool_running_label(&tool);
-                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                    if let Some(last) = self.stream_message() {
                         last.tools.push(ToolStep {
                             call_id,
                             tool,
@@ -3150,7 +3297,7 @@ impl State {
                     error,
                     preview,
                 } => {
-                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                    if let Some(last) = self.stream_message() {
                         let target = if let Some(ref cid) = call_id {
                             last.tools
                                 .iter_mut()
@@ -3174,7 +3321,7 @@ impl State {
                     self.status = "Thinking".to_string();
                 }
                 UiEvent::Reasoning(chunk) => {
-                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                    if let Some(last) = self.stream_message() {
                         if !last.reasoning.is_empty() {
                             last.reasoning.push('\n');
                         }
@@ -3192,33 +3339,36 @@ impl State {
                         .take()
                         .map(|t| t.elapsed().as_secs_f64())
                         .unwrap_or(0.0);
-                    let sess = self.current_session_mut();
-                    if sid.is_some() {
-                        sess.session_id = sid;
-                    }
-                    if let Some(last) = sess.messages.last_mut() {
-                        last.duration_s = elapsed;
-                        last.input_tokens = input_tokens;
-                        last.output_tokens = output_tokens;
-                        let (_, media) = split_media(&last.content);
-                        last.media = media;
+                    let mut title_for = None;
+                    if let Some(idx) = self.streaming_idx() {
+                        let sess = &mut self.sessions[idx];
+                        if sid.is_some() {
+                            sess.session_id = sid;
+                        }
+                        if let Some(last) = sess.messages.last_mut() {
+                            last.duration_s = elapsed;
+                            last.input_tokens = input_tokens;
+                            last.output_tokens = output_tokens;
+                            last.complete = true;
+                            let (_, media) = split_media(&last.content);
+                            last.media = media;
+                        }
+                        // Latest activity keeps the session from settling itself (T3 Code's
+                        // settlement date follows the latest message).
+                        sess.updated_at = now_ts();
+                        title_for = sess.session_id.clone();
                     }
                     self.streaming = false;
+                    self.stream_key = None;
                     self.sync_media();
-                    // Latest activity keeps the session from settling itself (T3 Code's
-                    // settlement date follows the latest message).
-                    self.current_session_mut().updated_at = now_ts();
-                    if let Some(sid) = self.current_session().session_id.clone() {
+                    if let Some(sid) = title_for {
                         self.title_pending.remove(&sid);
                         self.spawn_title_fetch(sid);
                     }
                     self.persist();
                     self.auto_settle_sessions(now_ts());
-                    if let Some((next, mode)) = self.prompt_queue.pop_front() {
-                        self.dispatch_prompt(next, mode);
-                    } else {
-                        self.status = "Ready".to_string();
-                    }
+                    self.status = "Ready".to_string();
+                    self.drain_queue();
                 }
                 UiEvent::SessionTitle { session_id, title } => {
                     if let Some(rec) = self
@@ -3274,14 +3424,18 @@ impl State {
                     }
                 }
                 UiEvent::ChatError(err) => {
-                    if let Some(last) = self.current_session_mut().messages.last_mut() {
+                    if let Some(last) = self.stream_message() {
                         if last.content.is_empty() {
                             last.content = format!("[error] {err}");
+                        } else {
+                            last.content.push_str(&format!("\n\n[error] {err}"));
                         }
                     }
                     self.streaming = false;
+                    self.stream_key = None;
                     self.status = format!("Error: {err}");
                     self.persist();
+                    self.drain_queue();
                 }
                 UiEvent::ChatReconnecting { attempt, max } => {
                     // The round keeps running on the hub: show that we are picking the stream
@@ -3761,7 +3915,7 @@ fn agent_toggle(id: &str, on: bool, locked: bool, fg: Color, bg: Color, border: 
                 .fill(if on { bg } else { fg.alpha(0.4) }),
         );
     if locked {
-        return pill;
+        return pill.disabled(true);
     }
     let id = id.to_string();
     pill.cursor(Cursor::Pointer)
@@ -5297,13 +5451,10 @@ fn onboarding_screen(
         .max_w(460.0)
         .gap(14.0)
         .child(
-            text(format!(
-                "Ciel setup - step {step} of {}",
-                if s.agents.len() > 1 { 3 } else { 2 }
-            ))
-            .key("ob-step")
-            .font(BADGE)
-            .color(muted),
+            text(format!("Ciel setup - step {step}"))
+                .key("ob-step")
+                .font(BADGE)
+                .color(muted),
         )
         .child(text(title).key("ob-title").font(TITLE).color(fg))
         .child(text(desc).key("ob-desc").font(LABEL_SM).color(muted).wrap());
@@ -5350,6 +5501,34 @@ fn onboarding_screen(
                             .wrap(),
                     ),
             );
+    } else if step == 3 && s.agents.is_empty() {
+        let note = if s.agents_loading {
+            "Loading agents...".to_string()
+        } else {
+            format!("The hub did not list its agents: {}. You can start with its own agent and choose later in Settings.", s.agents_error)
+        };
+        body = body.child(
+            text(note)
+                .key("ob-agents-note")
+                .font(LABEL_SM)
+                .color(fg)
+                .w_full()
+                .wrap(),
+        );
+        if !s.agents_loading {
+            actions = actions.child(
+                el().key("ob-retry")
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .h(32.0)
+                    .px(12.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(hover_bg)
+                    .on_press(|s: &mut State| s.refresh_agents())
+                    .child(text("Try again").font(LABEL_SM).color(muted)),
+            );
+        }
     } else if step == 3 {
         body = body.child(
             settings_card(
@@ -5704,7 +5883,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         let selected = idx == s.active_session && s.tab == Tab::Chat;
         let is_multi = s.selected_sessions.contains(&idx);
-        let busy = s.streaming && idx == s.active_session;
+        let busy = s.streaming_idx() == Some(idx);
         let hovered = s.hovered_session == Some(idx) && !busy;
         let (key, title, updated_at, ws_id) = {
             let sess = &s.sessions[idx];
@@ -6128,7 +6307,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         );
                     msg_list = msg_list.child(bubble);
                 } else {
-                    let is_streaming = s.streaming && i == last_idx;
+                    let is_streaming = s.streaming_here() && i == last_idx;
                     let mut block = col()
                         .key(format!("msg-{}-{}", sess.key, m.id))
                         .w_full()
@@ -6293,7 +6472,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     msg_list = msg_list.child(block);
                 }
             }
-            if s.streaming {
+            if s.streaming_here() {
                 let label = if s.status.is_empty() || s.status == "Ready" {
                     "Thinking".to_string()
                 } else {
@@ -6483,18 +6662,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(2.0)
                 .center_y();
             // A hub without agents ignores modes too: offer neither.
-            if s.agents_supported != Some(false) {
-                pickers = pickers.child(picker_btn(
-                    MODE_PICKER,
-                    s.current_session().mode.label().to_string(),
-                ));
+            // Except to a session left in Ask or Plan, which needs its way back to Build.
+            let mode = s.current_session().mode;
+            if s.modes_supported() != Some(false) || mode.read_only() {
+                pickers = pickers.child(picker_btn(MODE_PICKER, mode.label().to_string()));
             }
-            if s.offered_agents().len() > 1 || s.current_session().agent.is_some() {
-                pickers = pickers.child(picker_btn(AGENT_PICKER, s.current_agent_name()));
+            let agent_name = s.current_agent_name();
+            let offered = s.offered_agents();
+            if offered.len() > 1 || offered.first().is_some_and(|a| a.id != agent_name) {
+                pickers = pickers.child(picker_btn(AGENT_PICKER, agent_name));
             }
             let pickers = pickers.child(composer_ws_btn);
 
-            let action_btn = if s.streaming && !can_send {
+            let action_btn = if s.streaming_here() && !can_send {
                 el().key("stop-btn")
                     .role("button")
                     .cursor(Cursor::Pointer)
@@ -6805,7 +6985,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ],
             );
 
-            let agents_msg = if !s.agents_error.is_empty() {
+            let agents_msg = if s.agents_loading {
+                Some("Loading agents...".to_string())
+            } else if !s.agents_error.is_empty() {
                 Some(format!(
                     "The hub did not list its agents: {}",
                     s.agents_error
@@ -7939,7 +8121,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(rule(1.0, border));
                 } else if let Some(sess) = s.sessions.get(idx) {
                     let settled = sess.settled_at.is_some();
-                    let busy = s.streaming && idx == s.active_session;
+                    let busy = s.streaming_idx() == Some(idx);
                     let auto_off = sess.auto_settle_disabled;
                     menu = menu.child(if settled {
                         ctx_row("cm-unsettle", &ic::CIRCLE_CHECK, "Unsettle", "").on_press(
@@ -8289,23 +8471,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .child(text(note).font(LABEL_SM).color(muted).truncate()),
                     )
                     .children(current.then(|| icon(&ic::CHECK, 13.0).color(muted)))
+                    .a11y_selected(current)
+                    .disabled(!live)
             };
             if anchor == MODE_PICKER {
                 rows.clear();
                 for mode in ChatMode::ALL {
                     let current = s.current_session().mode == mode;
-                    dd_list = dd_list.child(
-                        choice(
-                            format!("dd-mode-{}", mode.label()),
-                            mode.label(),
-                            mode_hint(mode),
-                            current,
-                            true,
-                        )
-                        .cursor(Cursor::Pointer)
-                        .hover(hover_bg)
-                        .on_press(move |s: &mut State| s.select_mode(mode)),
+                    let live = !mode.read_only() || s.modes_supported() != Some(false);
+                    let mut item = choice(
+                        format!("dd-mode-{}", mode.label()),
+                        mode.label(),
+                        if live {
+                            mode_hint(mode)
+                        } else {
+                            "Needs a newer Ciel on the Hermes machine"
+                        },
+                        current,
+                        live,
                     );
+                    if live {
+                        item = item
+                            .cursor(Cursor::Pointer)
+                            .hover(hover_bg)
+                            .on_press(move |s: &mut State| s.select_mode(mode));
+                    }
+                    dd_list = dd_list.child(item);
                 }
             } else if anchor == AGENT_PICKER {
                 rows.clear();
@@ -8491,6 +8682,7 @@ fn demo_agents(s: &mut State) {
         mk("writer", "", false, AgentStatus::NoKey),
     ];
     s.agents_supported = Some(true);
+    s.agents_hub = s.hub_address().to_string();
     s.enabled_agents = Some(vec!["default".to_string(), "coder".to_string()]);
     let mut rec = new_session_record(None);
     rec.mode = ChatMode::Plan;
@@ -8506,6 +8698,7 @@ fn demo_agents(s: &mut State) {
         output_tokens: 40,
         input_tokens: 900,
         mode: ChatMode::Plan,
+        complete: true,
     }];
     s.sessions = vec![rec];
     s.active_session = 0;
@@ -8555,6 +8748,7 @@ fn main() {
                         output_tokens: 0,
                         input_tokens: 0,
                         mode: ChatMode::default(),
+                        complete: false,
                     },
                     Message {
                         id: 1,
@@ -8567,6 +8761,7 @@ fn main() {
                         output_tokens: 118,
                         input_tokens: 4200,
                         mode: ChatMode::default(),
+                        complete: false,
                     },
                 ],
             }];
@@ -8857,6 +9052,7 @@ mod term_tests {
             output_tokens,
             input_tokens,
             mode: ChatMode::default(),
+            complete: false,
         };
         assert_eq!(context_total_tokens(&msg("x", 4200, 118)), 4318);
         assert_eq!(context_total_tokens(&msg("", 4200, 118)), 4318);
@@ -8912,6 +9108,56 @@ mod agent_tests {
         assert_eq!(ids(None), ["main"]);
         assert_eq!(ids(Some(&["coder".to_string()])), ["coder"]);
         assert_eq!(ids(Some(&["deleted".to_string()])), ["main"]);
+    }
+
+    /// Going to another session mid-round must not move the answer, or the queue, there.
+    #[test]
+    fn a_round_stays_in_its_session() {
+        let dir = std::env::temp_dir().join(format!("ciel-app-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        std::env::set_var("XDG_STATE_HOME", &dir);
+        let mut s = State::new();
+        let mut a = new_session_record(None);
+        a.key = "a".to_string();
+        a.agent = Some("coder".to_string());
+        demo_agents(&mut s);
+        a.messages = s.sessions[0].messages.clone();
+        a.messages[0].content.clear();
+        a.messages[0].complete = false;
+        let mut b = a.clone();
+        b.key = "b".to_string();
+        b.agent = None;
+        s.sessions = vec![a, b];
+        s.streaming = true;
+        s.stream_key = Some("a".to_string());
+        s.active_session = 1;
+        assert!(!s.streaming_here());
+
+        s.tx.send(UiEvent::ChatDelta("plan".to_string())).unwrap();
+        s.tx.send(UiEvent::ChatError("lost".to_string())).unwrap();
+        s.poll_events();
+        assert!(s.sessions[0].messages[0].content.starts_with("plan"));
+        assert!(s.sessions[1].messages[0].content.is_empty());
+
+        // Half a plan is not offered for execution; a finished one is.
+        s.active_session = 0;
+        assert!(!s.plan_ready());
+        s.sessions[0].messages[0].complete = true;
+        assert!(s.plan_ready());
+
+        // What one hub supports says nothing about another.
+        assert!(s.mode_refusal(ChatMode::Ask).is_none());
+        s.server_input = TextEdit::new("http://other:1");
+        assert!(s.mode_refusal(ChatMode::Ask).is_some());
+        assert!(s.mode_refusal(ChatMode::Build).is_none());
+
+        // A new session follows the user's choice, not the hub's default.
+        s.enabled_agents = Some(vec!["coder".to_string()]);
+        assert_eq!(
+            s.agent_of(&new_session_record(None)).as_deref(),
+            Some("coder")
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A state file written before agents existed still loads.

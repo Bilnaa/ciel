@@ -68,6 +68,10 @@ async fn run_status(State(h): State<Arc<Hermes>>) -> Json<Value> {
     Json(json!({"status": if over { "completed" } else { "running" }}))
 }
 
+async fn stop_run(State(h): State<Arc<Hermes>>) {
+    h.over.store(true, Ordering::SeqCst);
+}
+
 async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -96,6 +100,7 @@ async fn agents_are_listed_routed_and_locked_by_mode() {
             .route("/p/{profile}/v1/models", get(models))
             .route("/p/{profile}/v1/runs", post(create_run))
             .route("/p/{profile}/v1/runs/{id}", get(run_status))
+            .route("/p/{profile}/v1/runs/{id}/stop", post(stop_run))
             .route(
                 "/p/{profile}/v1/runs/{id}/events",
                 get(|| async { "data: {\"event\":\"message.delta\",\"delta\":\"ok\"}\n\n" }),
@@ -127,7 +132,7 @@ async fn agents_are_listed_routed_and_locked_by_mode() {
         hermes_home: Some(home.clone()),
     })))
     .await;
-    let client = HubClient::new(hub_url, "t");
+    let client = HubClient::new(hub_url.clone(), "t");
 
     let agents = client.list_agents().await.unwrap().unwrap();
     let got: Vec<_> = agents.iter().map(|a| (a.id.as_str(), a.status)).collect();
@@ -187,6 +192,31 @@ async fn agents_are_listed_routed_and_locked_by_mode() {
     };
     let write = || json!({"path": "a.txt", "content": "x"});
 
+    // Accepted now, but its mount only asks for work once an Ask round is running.
+    client
+        .register(&RegisterRequest {
+            id: Some("slow".to_string()),
+            name: "slow".to_string(),
+            host: "h".to_string(),
+            os: "linux".to_string(),
+            root: root.to_string_lossy().to_string(),
+            read_only: false,
+            no_exec: false,
+            folders: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let late = tokio::spawn({
+        let client = client.clone();
+        let req = CallRequest {
+            op: "write".to_string(),
+            args: write(),
+            timeout: 10,
+        };
+        async move { client.call_workspace("slow", &req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
     // The answer stream ends early, but the agent is still at work: still read-only.
     let mut text = String::new();
     client
@@ -202,6 +232,8 @@ async fn agents_are_listed_routed_and_locked_by_mode() {
     assert!(!call("write", write()).await);
     assert!(!call("exec", json!({"command": "touch b.txt"})).await);
     assert!(!call("patch", json!({"path": "a.txt"})).await);
+    assert!(client.poll("slow", 1).await.unwrap().is_none());
+    assert!(late.await.unwrap().is_ok_and(|v| v["ok"] == false));
     assert!(!root.join("a.txt").exists() && !root.join("b.txt").exists());
 
     // A Build round next to it works with its grant, and only with it.
@@ -224,8 +256,22 @@ async fn agents_are_listed_routed_and_locked_by_mode() {
     assert!(call("write", args).await);
     assert!(root.join("a.txt").exists());
 
-    // Once Hermes reports the runs over, the folder is writable again.
-    hermes.over.store(true, Ordering::SeqCst);
+    // A read-only round needs a run the hub can follow.
+    let mut plain = chat(ChatMode::Ask, "coder");
+    plain.stream = false;
+    let status = reqwest::Client::new()
+        .post(format!("{hub_url}/chat"))
+        .bearer_auth("t")
+        .json(&plain)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status.as_u16(), 400);
+
+    // Stopping reaches Hermes; once it reports the runs over, the folder is writable again.
+    client.stop_chat("k").await.unwrap();
+    assert!(hermes.over.load(Ordering::SeqCst));
     let mut open = false;
     for _ in 0..50 {
         open = call("write", write()).await;
