@@ -1,37 +1,59 @@
 //! Prompts sent to the agent and the answers streamed back.
 
-use crate::model::{now_ts, split_media, MediaState, Message, QueuedPrompt, RoundTx, UiEvent};
+use crate::activity::tool_running_label;
+use crate::model::{
+    now_ts, split_media, MediaState, Message, QueuedPrompt, Round, ToolStep, UiEvent,
+};
 use crate::state::State;
 use ciel_core::client::HubClient;
 use ciel_core::config::Config;
 use ciel_core::protocol::{ChatEvent, ChatMode, ChatRequest};
-use rune::TextEdit;
+use rune::{TextEdit, Waker};
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+/// Asks the window for a frame.
+fn wake(waker: &Mutex<Option<Waker>>) {
+    if let Ok(g) = waker.lock() {
+        if let Some(w) = g.as_ref() {
+            w();
+        }
+    }
+}
 
 impl State {
-    /// Index of the session a round is running in.
-    pub(crate) fn streaming_idx(&self) -> Option<usize> {
-        let key = self.stream_key.as_deref().filter(|_| self.streaming)?;
-        self.sessions.iter().position(|s| s.key == key)
+    /// Whether a round is running in this session.
+    pub(crate) fn is_busy(&self, session: &str) -> bool {
+        self.rounds.iter().any(|r| r.session == session)
     }
 
-    /// Whether the round in progress is the open session's.
+    pub(crate) fn busy_sessions(&self) -> HashSet<String> {
+        self.rounds.iter().map(|r| r.session.clone()).collect()
+    }
+
+    /// The round of the open session.
+    pub(crate) fn round_here(&self) -> Option<&Round> {
+        let key = &self.current_session().key;
+        self.rounds.iter().find(|r| r.session == *key)
+    }
+
     pub(crate) fn streaming_here(&self) -> bool {
-        self.streaming_idx() == Some(self.active_session)
+        self.round_here().is_some()
     }
 
-    /// Answer being written, wherever the user is now; `None` once its session was closed.
-    pub(crate) fn stream_message(&mut self) -> Option<&mut Message> {
-        let idx = self.streaming_idx()?;
-        self.sessions[idx].messages.last_mut()
+    /// Prompts the open session has waiting.
+    pub(crate) fn queued_here(&self) -> usize {
+        let key = &self.current_session().key;
+        self.prompt_queue
+            .iter()
+            .filter(|q| q.session == *key)
+            .count()
     }
 
     /// Whether the open session ends on a plan the user can have carried out.
     pub(crate) fn plan_ready(&self) -> bool {
         !self.streaming_here()
-            && !self
-                .prompt_queue
-                .iter()
-                .any(|q| q.session == self.current_session().key)
+            && self.queued_here() == 0
             && self.current_session().messages.last().is_some_and(|m| {
                 m.role == "Hermes"
                     && m.mode == ChatMode::Plan
@@ -58,33 +80,40 @@ impl State {
         self.submit(item);
     }
 
-    /// Sends a prompt, or queues it behind the round in progress.
+    /// Sends a prompt, or queues it behind what its session is already doing.
     pub(crate) fn submit(&mut self, item: QueuedPrompt) {
-        if self.streaming {
+        let waiting = self.prompt_queue.iter().any(|q| q.session == item.session);
+        if waiting || self.is_busy(&item.session) {
             self.prompt_queue.push_back(item);
-            self.status = format!("Queued ({})", self.prompt_queue.len());
         } else {
             self.dispatch_prompt(item);
         }
     }
 
-    /// Sends the next queued prompt, if the hub can take it.
+    /// Position of the first prompt that is next in a session free to take it.
+    pub(crate) fn next_queued(&self, ok: impl Fn(&QueuedPrompt) -> bool) -> Option<usize> {
+        let mut taken = self.busy_sessions();
+        self.prompt_queue
+            .iter()
+            .position(|q| taken.insert(q.session.clone()) && ok(q))
+    }
+
+    pub(crate) fn dispatch_queued(&mut self, at: usize) {
+        if let Some(item) = self.prompt_queue.remove(at) {
+            self.dispatch_prompt(item);
+        }
+    }
+
+    /// Sends what every free session has queued next, if the hub can take it.
     pub(crate) fn drain_queue(&mut self) {
-        while !self.streaming {
-            let Some(next) = self.prompt_queue.front() else {
-                return;
-            };
-            // Not known yet: the answer about agents resumes the queue. A definite refusal is
-            // written in the session, so it does not hold back the prompts behind it.
-            if next.mode.read_only() && self.modes_supported().is_none() {
-                if !self.agents_loading {
-                    self.refresh_agents();
-                }
-                return;
-            }
-            if let Some(next) = self.prompt_queue.pop_front() {
-                self.dispatch_prompt(next);
-            }
+        // Not known yet: the answer about agents resumes the queue. A definite refusal is
+        // written in the session, so it does not hold back the prompts behind it.
+        let unknown = self.modes_supported().is_none();
+        while let Some(at) = self.next_queued(|q| !(unknown && q.mode.read_only())) {
+            self.dispatch_queued(at);
+        }
+        if unknown && !self.agents_loading && self.next_queued(|_| true).is_some() {
+            self.refresh_agents();
         }
     }
 
@@ -114,33 +143,39 @@ impl State {
         self.submit(item);
     }
 
-    /// Stops the round in progress, in Hermes too, and drops what its session had queued.
-    pub(crate) fn stop_streaming(&mut self) {
-        if let Some(handle) = self.stream_abort.take() {
-            handle.abort();
+    /// Stops the round of the open session.
+    pub(crate) fn stop_open_session(&mut self) {
+        let key = self.current_session().key.clone();
+        self.stop_session(&key);
+    }
+
+    /// Stops a session's round, in Hermes too, and drops what the session had queued.
+    pub(crate) fn stop_session(&mut self, key: &str) {
+        self.prompt_queue.retain(|q| q.session != key);
+        let Some(at) = self.rounds.iter().position(|r| r.session == key) else {
+            return;
+        };
+        let round = self.rounds.remove(at);
+        if let Some(abort) = round.abort {
+            abort.abort();
         }
-        let message = self.stream_message().map_or(0, |m| m.id);
-        if let Some(key) = self.stream_key.take() {
-            self.prompt_queue.retain(|q| q.session != key);
-            if let Some(client) = self.stream_client.take() {
-                let tx = self.tx.clone();
-                let waker = self.waker.clone();
-                self.rt.spawn(async move {
-                    if let Err(e) = client.stop_chat(&key).await {
-                        let _ = tx.send(UiEvent::StopFailed(key, message, e.to_string()));
-                        if let Ok(g) = waker.lock() {
-                            if let Some(w) = g.as_ref() {
-                                w();
-                            }
-                        }
-                    }
-                });
+        let message = self.answer_of(key).map_or(0, |m| m.id);
+        let key = round.session;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = round.client.stop_chat(&key).await {
+                let _ = tx.send(UiEvent::StopFailed(key, message, e.to_string()));
+                wake(&waker);
             }
-        }
-        self.streaming = false;
-        self.status = "Stopped".to_string();
+        });
         self.persist();
-        self.drain_queue();
+    }
+
+    /// Last message of a session, the one its round writes; `None` once it was closed.
+    fn answer_of(&mut self, key: &str) -> Option<&mut Message> {
+        let sess = self.sessions.iter_mut().find(|s| s.key == key)?;
+        sess.messages.last_mut()
     }
 
     pub(crate) fn dispatch_prompt(&mut self, item: QueuedPrompt) {
@@ -195,129 +230,162 @@ impl State {
             self.push_error(session_key, &why);
             return;
         }
-        self.round += 1;
-        self.stream_client = Some(client.clone());
-        self.stream_key = Some(session_key.clone());
-        self.streaming = true;
-        self.stream_started = Some(std::time::Instant::now());
-        self.status = "Thinking".to_string();
+        // A new try replaces the error of the previous one.
+        if self.error_session.as_ref() == Some(&session_key) {
+            self.error_session = None;
+            self.status = "Ready".to_string();
+        }
+        self.last_round += 1;
+        let id = self.last_round;
         self.persist();
 
         let req = ChatRequest {
             message: prompt,
             workspace_id: ws,
-            session_key: Some(session_key),
+            session_key: Some(session_key.clone()),
             session_id,
             stream: true,
             agent,
             mode,
         };
-        let tx = RoundTx {
-            round: self.round,
-            tx: self.tx.clone(),
-        };
+        let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let hub = client.clone();
         let handle = self.rt.spawn(async move {
-            let mut done_in = 0u64;
-            let mut done_out = 0u64;
-            let mut failed = false;
-            let res = client
-                .chat_stream(&req, |ev| match ev {
-                    ChatEvent::Delta { content } => {
-                        let _ = tx.send(UiEvent::ChatDelta(content));
-                        if let Ok(g) = waker.lock() {
-                            if let Some(w) = g.as_ref() {
-                                w();
-                            }
-                        }
-                    }
-                    ChatEvent::ToolStart {
-                        call_id,
-                        tool,
-                        preview,
-                    } => {
-                        let _ = tx.send(UiEvent::ToolStart {
-                            call_id,
-                            tool,
-                            preview,
-                        });
-                        if let Ok(g) = waker.lock() {
-                            if let Some(w) = g.as_ref() {
-                                w();
-                            }
-                        }
-                    }
-                    ChatEvent::ToolComplete {
-                        call_id,
-                        tool,
-                        duration,
-                        error,
-                        preview,
-                    } => {
-                        let _ = tx.send(UiEvent::ToolComplete {
-                            call_id,
-                            tool,
-                            duration,
-                            error,
-                            preview,
-                        });
-                        if let Ok(g) = waker.lock() {
-                            if let Some(w) = g.as_ref() {
-                                w();
-                            }
-                        }
-                    }
-                    ChatEvent::Reasoning { text } => {
-                        let _ = tx.send(UiEvent::Reasoning(text));
-                        if let Ok(g) = waker.lock() {
-                            if let Some(w) = g.as_ref() {
-                                w();
-                            }
-                        }
-                    }
-                    ChatEvent::Error { error } => {
-                        failed = true;
-                        let _ = tx.send(UiEvent::ChatError(error));
-                    }
-                    ChatEvent::Reconnecting { attempt, max } => {
-                        let _ = tx.send(UiEvent::ChatReconnecting { attempt, max });
-                        if let Ok(g) = waker.lock() {
-                            if let Some(w) = g.as_ref() {
-                                w();
-                            }
-                        }
-                    }
-                    ChatEvent::Done {
-                        input_tokens,
-                        output_tokens,
-                        ..
-                    } => {
-                        done_in = input_tokens;
-                        done_out = output_tokens;
-                    }
+            let res = hub
+                .chat_stream(&req, |ev| {
+                    let _ = tx.send(UiEvent::Round(id, ev));
+                    wake(&waker);
                 })
                 .await;
-            match res {
-                // Already reported, and over.
-                _ if failed => {}
-                Ok(sid) => {
-                    let _ = tx.send(UiEvent::ChatDone {
-                        session_id: sid,
-                        input_tokens: done_in,
-                        output_tokens: done_out,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::ChatError(e.to_string()));
-                }
-            }
-            if let Ok(g) = waker.lock() {
-                if let Some(w) = g.as_ref() {
-                    w();
-                }
-            }
+            let _ = tx.send(UiEvent::RoundOver(id, res.map_err(|e| e.to_string())));
+            wake(&waker);
         });
-        self.stream_abort = Some(handle.abort_handle());
+        self.rounds.push(Round {
+            id,
+            session: session_key,
+            client,
+            abort: Some(handle.abort_handle()),
+            started: std::time::Instant::now(),
+            status: "Thinking".to_string(),
+        });
+    }
+
+    /// Writes what a round just said in the session it belongs to, wherever the user is now.
+    pub(crate) fn round_event(&mut self, id: u64, ev: ChatEvent) {
+        let Some(at) = self.rounds.iter().position(|r| r.id == id) else {
+            return;
+        };
+        if let ChatEvent::Error { error } = ev {
+            self.round_over(id, Err(error));
+            return;
+        }
+        let key = self.rounds[at].session.clone();
+        let status = match &ev {
+            ChatEvent::Delta { .. } => "Writing".to_string(),
+            ChatEvent::ToolStart { tool, .. } => tool_running_label(tool),
+            // The round keeps running on the hub: show that we are picking the stream back up
+            // instead of looking stuck on "Thinking".
+            ChatEvent::Reconnecting { attempt, max } => {
+                format!("Connection lost · resuming ({attempt}/{max})")
+            }
+            _ => "Thinking".to_string(),
+        };
+        self.rounds[at].status = status;
+        if matches!(ev, ChatEvent::Reconnecting { .. }) {
+            self.persist();
+        }
+        let Some(last) = self.answer_of(&key) else {
+            return;
+        };
+        match ev {
+            ChatEvent::Delta { content } => last.content.push_str(&content),
+            ChatEvent::ToolStart {
+                call_id,
+                tool,
+                preview,
+            } => last.tools.push(ToolStep {
+                call_id,
+                tool,
+                preview,
+                running: true,
+                duration: 0.0,
+                error: false,
+                interrupted: false,
+            }),
+            ChatEvent::ToolComplete {
+                call_id,
+                tool,
+                duration,
+                error,
+                preview,
+            } => {
+                let step = last.tools.iter_mut().rev().find(|t| match &call_id {
+                    Some(cid) => t.call_id.as_ref() == Some(cid),
+                    None => t.running && t.tool == tool,
+                });
+                if let Some(step) = step {
+                    step.running = false;
+                    step.duration = duration;
+                    step.error = error;
+                    if step.preview.is_empty() {
+                        step.preview = preview;
+                    }
+                }
+            }
+            ChatEvent::Reasoning { text } => {
+                if !last.reasoning.is_empty() {
+                    last.reasoning.push('\n');
+                }
+                last.reasoning.push_str(&text);
+            }
+            ChatEvent::Done {
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                last.input_tokens = input_tokens;
+                last.output_tokens = output_tokens;
+            }
+            ChatEvent::Error { .. } | ChatEvent::Reconnecting { .. } => {}
+        }
+    }
+
+    /// Ends a round, then sends what its session has queued.
+    pub(crate) fn round_over(&mut self, id: u64, res: Result<Option<String>, String>) {
+        let Some(at) = self.rounds.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let round = self.rounds.remove(at);
+        match res {
+            Err(e) => self.push_error(round.session, &e),
+            Ok(sid) => {
+                let sess = self.sessions.iter_mut().find(|s| s.key == round.session);
+                let mut title_for = None;
+                if let Some(sess) = sess {
+                    if sid.is_some() {
+                        sess.session_id = sid;
+                    }
+                    if let Some(last) = sess.messages.last_mut() {
+                        last.duration_s = round.started.elapsed().as_secs_f64();
+                        last.complete = true;
+                        last.media = split_media(&last.content).1;
+                    }
+                    // Latest activity keeps the session from settling itself (T3 Code's
+                    // settlement date follows the latest message).
+                    sess.updated_at = now_ts();
+                    title_for = sess.session_id.clone();
+                }
+                self.sync_media();
+                if let Some(sid) = title_for {
+                    self.title_pending.remove(&sid);
+                    self.spawn_title_fetch(sid);
+                }
+                self.persist();
+                self.auto_settle_sessions(now_ts());
+            }
+        }
+        self.drain_queue();
     }
 
     /// Reports a stop that failed in the answer it was about: a newer one may be under way.
@@ -327,7 +395,7 @@ impl State {
         if let Some(m) = sess.and_then(|s| s.messages.iter_mut().find(|m| m.id == message)) {
             m.append_error(err);
         }
-        if !self.streaming {
+        if !self.is_busy(&key) {
             self.status = format!("Error: {err}");
             // Its session was closed: say it in the open one.
             self.error_session = Some(if closed {

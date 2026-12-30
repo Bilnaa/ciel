@@ -292,9 +292,9 @@ impl State {
 #[cfg(test)]
 mod agent_tests {
     use crate::agents::{demo_agents, offered_agents};
-    use crate::model::{new_session_record, QueuedPrompt, SessionRecord, UiEvent};
+    use crate::model::{new_session_record, QueuedPrompt, Round, SessionRecord, UiEvent};
     use crate::state::State;
-    use ciel_core::protocol::{AgentInfo, AgentStatus, ChatMode};
+    use ciel_core::protocol::{AgentInfo, AgentStatus, ChatEvent, ChatMode};
     use rune::TextEdit;
 
     fn agent(id: &str, is_default: bool) -> AgentInfo {
@@ -321,6 +321,17 @@ mod agent_tests {
         assert_eq!(ids(Some(&["deleted".to_string()])), ["main"]);
     }
 
+    fn round(s: &State, id: u64, session: &str) -> Round {
+        Round {
+            id,
+            session: session.to_string(),
+            client: s.client().unwrap(),
+            abort: None,
+            started: std::time::Instant::now(),
+            status: String::new(),
+        }
+    }
+
     /// Going to another session mid-round must not move the answer, or the queue, there.
     #[test]
     fn a_round_stays_in_its_session() {
@@ -339,25 +350,32 @@ mod agent_tests {
         b.key = "b".to_string();
         b.agent = None;
         s.sessions = vec![a, b];
-        s.streaming = true;
-        s.stream_key = Some("a".to_string());
+        s.rounds = vec![round(&s, 1, "a"), round(&s, 2, "b")];
         s.active_session = 1;
-        assert!(!s.streaming_here());
 
-        s.tx.send(UiEvent::ChatDelta("plan".to_string())).unwrap();
-        s.tx.send(UiEvent::ChatError("lost".to_string())).unwrap();
+        // Two sessions answer at once, each in its own place.
+        let delta = |id: u64, text: &str| {
+            let content = text.to_string();
+            UiEvent::Round(id, ChatEvent::Delta { content })
+        };
+        s.tx.send(delta(1, "plan")).unwrap();
+        s.tx.send(delta(2, "other")).unwrap();
+        s.tx.send(UiEvent::RoundOver(1, Err("lost".to_string())))
+            .unwrap();
+        // What an ended round still had to say goes nowhere.
+        s.tx.send(delta(1, "late")).unwrap();
         s.poll_events();
         assert!(s.sessions[0].messages[0].content.starts_with("plan"));
-        assert!(s.sessions[1].messages[0].content.is_empty());
+        assert!(!s.sessions[0].messages[0].content.contains("late"));
+        assert_eq!(s.sessions[1].messages[0].content, "other");
+        assert!(!s.is_busy("a") && s.streaming_here());
 
-        // What a stopped round still had to say does not reach the next one.
-        s.streaming = true;
-        s.stream_key = Some("b".to_string());
-        s.round = 2;
-        let late = UiEvent::ChatDelta("late".to_string());
-        s.tx.send(UiEvent::Round(1, Box::new(late))).unwrap();
-        s.poll_events();
-        assert!(s.sessions[1].messages[0].content.is_empty());
+        // Stopping one leaves the other alone.
+        s.rounds.push(round(&s, 3, "a"));
+        s.stop_open_session();
+        assert!(s.is_busy("a") && !s.is_busy("b"));
+        s.rounds = vec![round(&s, 4, "b")];
+        s.sessions[1].messages[0].content.clear();
 
         // A queued prompt keeps the agent it was written for.
         s.sessions[1].messages.clear();
@@ -378,7 +396,6 @@ mod agent_tests {
         s.prompt_queue.clear();
 
         // A failed stop is written in the answer it was about, not in the newer one.
-        s.streaming = true;
         let mut newer = s.sessions[0].messages[0].clone();
         newer.id = 99;
         newer.content.clear();
@@ -392,8 +409,7 @@ mod agent_tests {
         s.sessions[0].messages.pop();
 
         // An Ask prompt the hub cannot vouch for reports it and leaves the queue.
-        s.streaming = false;
-        s.stream_key = None;
+        s.rounds.clear();
         let hub = std::mem::replace(&mut s.hub_url, "http://127.0.0.1:9".to_string());
         let agents = s.agents.clone();
         s.prompt_queue.push_back(QueuedPrompt {
@@ -409,13 +425,11 @@ mod agent_tests {
         })
         .unwrap();
         s.poll_events();
-        assert!(s.prompt_queue.is_empty() && !s.streaming);
+        assert!(s.prompt_queue.is_empty() && s.rounds.is_empty());
         let last = s.sessions[1].messages.last().unwrap();
         assert!(last.content.contains("offline"), "{}", last.content);
         s.hub_url = hub;
         s.agents = agents;
-        s.streaming = false;
-        s.stream_key = None;
 
         // Half a plan is not offered for execution; a finished one is.
         s.active_session = 0;

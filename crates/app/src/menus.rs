@@ -116,7 +116,7 @@ pub(crate) fn context_menu(
                     .child(rule(1.0, border));
             } else if let Some(sess) = s.sessions.get(idx) {
                 let settled = sess.settled_at.is_some();
-                let busy = s.streaming_idx() == Some(idx);
+                let busy = s.is_busy(&sess.key);
                 let auto_off = sess.auto_settle_disabled;
                 menu = menu.child(if settled {
                     ctx_row("cm-unsettle", &ic::CIRCLE_CHECK, "Unsettle", "").on_press(

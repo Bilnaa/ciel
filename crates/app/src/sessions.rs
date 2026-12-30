@@ -109,10 +109,11 @@ impl State {
     /// that many days settles itself. A run in progress keeps its session, and a session with
     /// auto-settle turned off is left alone.
     pub(crate) fn auto_settle_sessions(&mut self, now: i64) -> bool {
-        let busy = self.streaming_idx();
+        let busy = self.busy_sessions();
         let mut changed = false;
-        for (idx, sess) in self.sessions.iter_mut().enumerate() {
-            if auto_settle_due(sess, now, self.auto_settle_days, busy == Some(idx)) {
+        for sess in &mut self.sessions {
+            let busy = busy.contains(&sess.key);
+            if auto_settle_due(sess, now, self.auto_settle_days, busy) {
                 sess.settled_at = Some(now);
                 changed = true;
             }
@@ -169,14 +170,14 @@ impl State {
     /// Settle sessions (T3 Code's `thread.settle`): they leave the active list for the
     /// Settled shelf. A run in progress keeps its session, and an undo is offered.
     pub(crate) fn settle_sessions(&mut self, idxs: &[usize], now: i64) {
-        let busy = self.streaming_idx();
+        let busy = self.busy_sessions();
         let mut prev = Vec::new();
         let mut single = String::new();
         for &idx in idxs {
             let Some(sess) = self.sessions.get_mut(idx) else {
                 continue;
             };
-            if sess.settled_at.is_some() || busy == Some(idx) {
+            if sess.settled_at.is_some() || busy.contains(&sess.key) {
                 continue;
             }
             single = sess.title.clone();
@@ -225,14 +226,14 @@ impl State {
     }
 
     pub(crate) fn snooze_sessions(&mut self, idxs: &[usize], until: i64) {
-        let busy = self.streaming_idx();
+        let busy = self.busy_sessions();
         let mut prev = Vec::new();
         let mut single = String::new();
         for &idx in idxs {
             let Some(sess) = self.sessions.get_mut(idx) else {
                 continue;
             };
-            if sess.settled_at.is_some() || busy == Some(idx) {
+            if sess.settled_at.is_some() || busy.contains(&sess.key) {
                 continue;
             }
             single = sess.title.clone();
@@ -304,17 +305,30 @@ impl State {
         if self.sessions.len() <= 1 || idx >= self.sessions.len() {
             return;
         }
-        if self.streaming_idx() == Some(idx) {
-            self.stop_streaming();
+        self.remove_sessions(&[idx]);
+    }
+
+    /// Stops and removes sessions, given in increasing order. The open one stays open unless
+    /// it is among them.
+    fn remove_sessions(&mut self, idxs: &[usize]) {
+        let open = self.current_session().key.clone();
+        for &idx in idxs.iter().rev() {
+            let key = self.sessions[idx].key.clone();
+            self.stop_session(&key);
+            self.sessions.remove(idx);
         }
-        self.sessions.remove(idx);
-        let sessions = &self.sessions;
-        self.prompt_queue
-            .retain(|q| sessions.iter().any(|s| s.key == q.session));
         self.selected_sessions.clear();
         self.selection_anchor = None;
-        if self.active_session >= self.sessions.len() {
-            self.active_session = self.sessions.len() - 1;
+        self.hovered_session = None;
+        match self.sessions.iter().position(|s| s.key == open) {
+            Some(idx) => self.active_session = idx,
+            None => {
+                self.active_session = self.active_session.min(self.sessions.len() - 1);
+                // The next prompt goes to the folder of the session now on screen.
+                if let Some(ws) = self.current_session().workspace_id.clone() {
+                    self.active_workspace = Some(ws);
+                }
+            }
         }
         self.persist();
     }
@@ -335,21 +349,7 @@ impl State {
         if to_remove.len() >= self.sessions.len() {
             to_remove.pop();
         }
-        for idx in to_remove.into_iter().rev() {
-            if self.streaming_idx() == Some(idx) {
-                self.stop_streaming();
-            }
-            self.sessions.remove(idx);
-        }
-        let sessions = &self.sessions;
-        self.prompt_queue
-            .retain(|q| sessions.iter().any(|s| s.key == q.session));
-        self.selected_sessions.clear();
-        self.selection_anchor = None;
-        if self.active_session >= self.sessions.len() {
-            self.active_session = self.sessions.len().saturating_sub(1);
-        }
-        self.persist();
+        self.remove_sessions(&to_remove);
     }
 
     pub(crate) fn click_session(&mut self, idx: usize, shift: bool, cmd: bool) {

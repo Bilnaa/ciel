@@ -1,9 +1,8 @@
 //! Application state: construction, saving, keyboard and incoming events.
 
-use crate::activity::tool_running_label;
 use crate::model::{
-    new_session_record, now_ts, split_media, ContextMenuTarget, MediaState, PersistedState,
-    QueuedPrompt, SessionRecord, SettingsPage, SidePanel, Tab, ToolStep, UiEvent,
+    new_session_record, now_ts, ContextMenuTarget, MediaState, PersistedState, QueuedPrompt, Round,
+    SessionRecord, SettingsPage, SidePanel, Tab, UiEvent,
 };
 use crate::onboarding::Onboarding;
 use crate::sessions::{UndoNotice, UNDO_WINDOW_S};
@@ -66,14 +65,10 @@ pub(crate) struct State {
     pub(crate) agents_error: String,
     pub(crate) enabled_agents: Option<Vec<String>>,
     pub(crate) last_agent: Option<String>,
-    pub(crate) streaming: bool,
-    pub(crate) stream_abort: Option<tokio::task::AbortHandle>,
-    /// Session the running round belongs to, which need not be the open one.
-    pub(crate) stream_key: Option<String>,
-    /// Hub the running round was sent to: Settings may name another one since.
-    pub(crate) stream_client: Option<HubClient>,
-    /// Number of the latest round. Events still in the channel from an earlier one are dropped.
-    pub(crate) round: u64,
+    /// Chat rounds in progress, one per session at most.
+    pub(crate) rounds: Vec<Round>,
+    /// Number given to the latest round.
+    pub(crate) last_round: u64,
     /// Session the error in `status` is about.
     pub(crate) error_session: Option<String>,
     /// Hub in use, as saved; the inputs below may hold an edit in progress.
@@ -81,7 +76,6 @@ pub(crate) struct State {
     pub(crate) hub_token: String,
     /// Folders being announced again after a launch: they do not become the active one.
     pub(crate) remounting: std::collections::HashSet<String>,
-    pub(crate) stream_started: Option<std::time::Instant>,
     pub(crate) collapsed_tools: std::collections::HashSet<String>,
     pub(crate) project_icons: std::collections::HashMap<String, Option<rune::Pixels>>,
     /// Decoded `MEDIA:` attachments by path.
@@ -223,18 +217,14 @@ impl State {
             agents_hub: String::new(),
             agents_loading: false,
             remounting: std::collections::HashSet::new(),
-            stream_key: None,
-            stream_client: None,
-            round: 0,
+            last_round: 0,
             error_session: None,
             hub_url: cfg.server_url.trim().to_string(),
             hub_token: cfg.token.trim().to_string(),
             agents_error: String::new(),
             enabled_agents: saved.enabled_agents,
             last_agent: saved.last_agent,
-            streaming: false,
-            stream_abort: None,
-            stream_started: None,
+            rounds: Vec::new(),
             collapsed_tools: std::collections::HashSet::new(),
             project_icons: std::collections::HashMap::new(),
             media_states: std::collections::HashMap::new(),
@@ -492,7 +482,7 @@ impl State {
         }
         if !self.picker_open {
             if ev.key == Key::Escape && self.streaming_here() {
-                self.stop_streaming();
+                self.stop_open_session();
                 return true;
             }
             return false;
@@ -548,13 +538,9 @@ impl State {
         let mut changed = false;
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
-            let ev = match ev {
-                UiEvent::Round(n, ev) if n == self.round && self.streaming => *ev,
-                UiEvent::Round(..) => continue,
-                ev => ev,
-            };
             match ev {
-                UiEvent::Round(..) => {}
+                UiEvent::Round(id, ev) => self.round_event(id, ev),
+                UiEvent::RoundOver(id, res) => self.round_over(id, res),
                 UiEvent::StopFailed(key, message, e) => {
                     let err =
                         format!("the agent may still be working, it could not be stopped: {e}");
@@ -596,7 +582,7 @@ impl State {
                             self.agents_hub = hub;
                             self.agents_error.clear();
                             // A prompt refused for want of this answer can go now.
-                            if !self.streaming && self.status.starts_with("Error:") {
+                            if self.status.starts_with("Error:") {
                                 self.status = "Ready".to_string();
                             }
                             let waiting = self.onboarding.as_ref().is_some_and(|o| o.step == 3);
@@ -610,17 +596,11 @@ impl State {
                                 self.agents.clear();
                             }
                             self.agents_error = e;
-                            // The prompt that was waiting for this answer says why it stays
-                            // unanswered, and lets the others go.
-                            let stuck = !self.streaming
-                                && self.modes_supported().is_none()
-                                && self
-                                    .prompt_queue
-                                    .front()
-                                    .is_some_and(|q| q.mode.read_only());
-                            if stuck {
-                                if let Some(q) = self.prompt_queue.pop_front() {
-                                    self.dispatch_prompt(q);
+                            // The prompts that were waiting for this answer say why they stay
+                            // unanswered, and let the others go.
+                            if self.modes_supported().is_none() {
+                                while let Some(at) = self.next_queued(|q| q.mode.read_only()) {
+                                    self.dispatch_queued(at);
                                 }
                                 self.drain_queue();
                             }
@@ -709,111 +689,6 @@ impl State {
                         self.new_ws_error = e;
                     }
                 }
-                UiEvent::ChatDelta(chunk) => {
-                    if let Some(last) = self.stream_message() {
-                        last.content.push_str(&chunk);
-                    }
-                    self.status = "Writing".to_string();
-                }
-                UiEvent::ToolStart {
-                    call_id,
-                    tool,
-                    preview,
-                } => {
-                    self.status = tool_running_label(&tool);
-                    if let Some(last) = self.stream_message() {
-                        last.tools.push(ToolStep {
-                            call_id,
-                            tool,
-                            preview,
-                            running: true,
-                            duration: 0.0,
-                            error: false,
-                            interrupted: false,
-                        });
-                    }
-                }
-                UiEvent::ToolComplete {
-                    call_id,
-                    tool,
-                    duration,
-                    error,
-                    preview,
-                } => {
-                    if let Some(last) = self.stream_message() {
-                        let target = if let Some(ref cid) = call_id {
-                            last.tools
-                                .iter_mut()
-                                .rev()
-                                .find(|t| t.call_id.as_deref() == Some(cid.as_str()))
-                        } else {
-                            last.tools
-                                .iter_mut()
-                                .rev()
-                                .find(|t| t.running && t.tool == tool)
-                        };
-                        if let Some(step) = target {
-                            step.running = false;
-                            step.duration = duration;
-                            step.error = error;
-                            if step.preview.is_empty() && !preview.is_empty() {
-                                step.preview = preview;
-                            }
-                        }
-                    }
-                    self.status = "Thinking".to_string();
-                }
-                UiEvent::Reasoning(chunk) => {
-                    if let Some(last) = self.stream_message() {
-                        if !last.reasoning.is_empty() {
-                            last.reasoning.push('\n');
-                        }
-                        last.reasoning.push_str(&chunk);
-                    }
-                    self.status = "Thinking".to_string();
-                }
-                UiEvent::ChatDone {
-                    session_id: sid,
-                    input_tokens,
-                    output_tokens,
-                } => {
-                    let elapsed = self
-                        .stream_started
-                        .take()
-                        .map(|t| t.elapsed().as_secs_f64())
-                        .unwrap_or(0.0);
-                    let mut title_for = None;
-                    if let Some(idx) = self.streaming_idx() {
-                        let sess = &mut self.sessions[idx];
-                        if sid.is_some() {
-                            sess.session_id = sid;
-                        }
-                        if let Some(last) = sess.messages.last_mut() {
-                            last.duration_s = elapsed;
-                            last.input_tokens = input_tokens;
-                            last.output_tokens = output_tokens;
-                            last.complete = true;
-                            let (_, media) = split_media(&last.content);
-                            last.media = media;
-                        }
-                        // Latest activity keeps the session from settling itself (T3 Code's
-                        // settlement date follows the latest message).
-                        sess.updated_at = now_ts();
-                        title_for = sess.session_id.clone();
-                    }
-                    self.streaming = false;
-                    self.stream_key = None;
-                    self.stream_client = None;
-                    self.sync_media();
-                    if let Some(sid) = title_for {
-                        self.title_pending.remove(&sid);
-                        self.spawn_title_fetch(sid);
-                    }
-                    self.persist();
-                    self.auto_settle_sessions(now_ts());
-                    self.status = "Ready".to_string();
-                    self.drain_queue();
-                }
                 UiEvent::SessionTitle { session_id, title } => {
                     if let Some(rec) = self
                         .sessions
@@ -866,20 +741,6 @@ impl State {
                         let cut = self.term_output.len() - 60_000;
                         self.term_output = self.term_output[cut..].to_string();
                     }
-                }
-                UiEvent::ChatError(err) => {
-                    self.streaming = false;
-                    self.stream_client = None;
-                    if let Some(key) = self.stream_key.take() {
-                        self.push_error(key, &err);
-                    }
-                    self.drain_queue();
-                }
-                UiEvent::ChatReconnecting { attempt, max } => {
-                    // The round keeps running on the hub: show that we are picking the stream
-                    // back up instead of looking stuck on "Thinking".
-                    self.status = format!("Connection lost · resuming ({attempt}/{max})");
-                    self.persist();
                 }
             }
         }

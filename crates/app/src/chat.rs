@@ -258,12 +258,7 @@ pub(crate) fn chat_page(s: &State, look: &Look) -> El {
             msg_list = msg_list.child(block);
         }
     }
-    if s.streaming_here() {
-        let label = if s.status.is_empty() || s.status == "Ready" {
-            "Thinking".to_string()
-        } else {
-            s.status.clone()
-        };
+    if let Some(round) = s.round_here() {
         msg_list = msg_list.child(
             row()
                 .key("timeline-status")
@@ -272,7 +267,13 @@ pub(crate) fn chat_page(s: &State, look: &Look) -> El {
                 .py(4.0)
                 .gap(8.0)
                 .center_y()
-                .child(shimmer_text("working-shimmer", &label, LABEL_SM, muted, fg)),
+                .child(shimmer_text(
+                    "working-shimmer",
+                    &round.status,
+                    LABEL_SM,
+                    muted,
+                    fg,
+                )),
         );
     } else if s.status.starts_with("Offline")
         || s.status.starts_with("Error:") && s.error_session.as_ref() == Some(&sess.key)
@@ -390,8 +391,8 @@ pub(crate) fn chat_page(s: &State, look: &Look) -> El {
         .on_edit(|s: &mut State| &mut s.prompt_input)
         .on_submit(|s: &mut State, _| s.send_prompt());
 
-    let queue_badge = if !s.prompt_queue.is_empty() {
-        format!(" · {} queued", s.prompt_queue.len())
+    let queue_badge = if s.queued_here() > 0 {
+        format!(" · {} queued", s.queued_here())
     } else {
         String::new()
     };
@@ -477,7 +478,7 @@ pub(crate) fn chat_page(s: &State, look: &Look) -> El {
             .center()
             .fill(fg)
             .hover(fg.alpha(0.88))
-            .on_press(|s: &mut State| s.stop_streaming())
+            .on_press(|s: &mut State| s.stop_open_session())
             .child(icon(&ic::STOP, 13.0).color(bg))
     } else {
         submit_button(can_send, dark, fg, bg).on_press(|s: &mut State| s.send_prompt())
