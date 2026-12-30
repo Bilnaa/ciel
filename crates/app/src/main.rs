@@ -5044,6 +5044,8 @@ fn onboarding_screen(
         .w_full()
         .h_full()
         .fill(bg)
+        .px(24.0)
+        .py(20.0)
         .center()
         .child(body)
 }
@@ -7906,6 +7908,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn main() {
     let mut spec = AppSpec::new("Ciel", (1220.0, 760.0), State::new, view);
+    // The setup assistant's tallest screen (step 2 with the iCloud notice and an error) is
+    // 436 px high with its margins: keep the window at least that tall so it never clips.
+    spec.min_size = Some((420.0, 460.0));
     spec.scenes = &[
         ("default", |_| {}),
         ("chat", |s: &mut State| {

@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 ### Changed
 
 - `GET /workspaces` errors are surfaced by the client instead of an empty list, so a wrong token is reported as such.
+- The setup assistant keeps 24 px side margins on narrow windows and the window refuses to shrink below 420×460, the height of its tallest screen.
 
 ## [2.0.0] - 2026-12-30
 
