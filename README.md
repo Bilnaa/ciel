@@ -144,7 +144,8 @@ codes are rate limited (8 per minute), and `ciel init --rotate-pair` replaces it
 ### 2. On the Mac or PC: open Ciel
 
 On first launch the application opens on the setup assistant instead of the chat, when
-there is no token in the configuration or when the assistant has not been completed once.
+there is no token in the configuration, or when no folder is shared yet and the assistant
+has not been completed or skipped once.
 When `ciel init` ran on this same machine, the token is already there and the assistant
 opens directly on step 2:
 
