@@ -127,7 +127,15 @@ offers to:
   token from `config.toml`, so the token stays out of the command line. The option is only
   offered once the hub answers, since Hermes checks the connection before registering.
 
-It ends with the two values the client needs:
+On Linux, systemd stops per-user services when you log out and only starts them at the next
+login, unless lingering is on. `ciel init` warns when it is off. To keep the hub running
+without an open session, and start it at boot:
+
+```sh
+sudo loginctl enable-linger "$(id -un)"
+```
+
+`ciel init` ends with the two values the client needs:
 
 ```
   Hub address  http://100.64.0.1:7790
