@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use ciel_core::client::{run_mount_loop, HubClient};
 use ciel_core::config::Config;
 use ciel_core::executor::Executor;
-use ciel_core::protocol::{CallRequest, ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
+use ciel_core::protocol::{
+    AgentInfo, AgentStatus, CallRequest, ChatEvent, ChatMode, ChatRequest, RegisterRequest,
+    WorkspaceInfo,
+};
 use rune::{
     col, el, icon, row, rule, text, text_input, App, AppSpec, Color, Cursor, Cx, Drag, Easing, El,
     Family, GridRow, Icon, Key, KeyEvent, LineCap, LoopSpec, Path, Phase, PointerPress, ScrollSpec,
@@ -63,6 +66,7 @@ const TITLEBAR_H: f32 = 36.0;
 enum SettingsPage {
     Appearance,
     Connection,
+    Agents,
     Workspace,
 }
 
@@ -147,6 +151,9 @@ struct Message {
     output_tokens: u64,
     #[serde(default)]
     input_tokens: u64,
+    /// Mode the round ran in; a finished Plan answer offers to carry the plan out.
+    #[serde(default)]
+    mode: ChatMode,
 }
 
 fn now_ts() -> i64 {
@@ -220,6 +227,12 @@ struct SessionRecord {
     /// Per-session opt-out of auto-settle (`autoSettleDisabledAt` in T3 Code).
     #[serde(default)]
     auto_settle_disabled: bool,
+    /// Hermes profile the session talks to; `None` = the one the hub is configured with. Fixed
+    /// once the session has messages: each profile keeps its own history.
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    mode: ChatMode,
 }
 
 /// Inactivity after which a session settles itself, in days. T3 Code defaults to 7
@@ -325,6 +338,12 @@ struct PersistedState {
     /// The setup assistant was completed or skipped once: do not show it again on launch.
     #[serde(default)]
     setup_done: bool,
+    /// Agents offered in the composer; `None` = never chosen, only the hub's own.
+    #[serde(default)]
+    enabled_agents: Option<Vec<String>>,
+    /// Agent picked last, which new sessions start with.
+    #[serde(default)]
+    last_agent: Option<String>,
 }
 
 /// A repository or folder the mount found under a workspace root.
@@ -337,6 +356,8 @@ struct RepoRow {
 enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
+    /// `None` = the hub predates agents and modes.
+    Agents(Result<Option<Vec<AgentInfo>>, String>),
     ChatDelta(String),
     ToolStart {
         call_id: Option<String>,
@@ -1039,10 +1060,13 @@ enum ObField {
     Folder,
 }
 
-/// First-run onboarding: the two screens a fresh install shows instead of the chat.
+/// First-run onboarding: the screens a fresh install shows instead of the chat.
 struct Onboarding {
-    /// 1 = hub address + pairing code, 2 = folder to share with Hermes.
+    /// 1 = hub address + pairing code, 2 = folder to share with Hermes, 3 = agents to use
+    /// (only when the Hermes installation has several).
     step: u8,
+    /// Workspace mounted at step 2, opened when the assistant closes.
+    mounted: Option<String>,
     url: TextEdit,
     code: TextEdit,
     folder: TextEdit,
@@ -1063,6 +1087,7 @@ impl Onboarding {
         let step = if cfg.token.trim().is_empty() { 1 } else { 2 };
         Self {
             step,
+            mounted: None,
             url: TextEdit::new(&url),
             code: TextEdit::new(""),
             folder: TextEdit::new(&home),
@@ -1167,7 +1192,14 @@ struct State {
     mount_stops: Vec<watch::Sender<bool>>,
     sessions: Vec<SessionRecord>,
     active_session: usize,
-    prompt_queue: VecDeque<String>,
+    prompt_queue: VecDeque<(String, ChatMode)>,
+    /// Agents of the Hermes installation, as the hub last listed them.
+    agents: Vec<AgentInfo>,
+    /// Whether the hub knows agents and enforces modes; `None` until it answered.
+    agents_supported: Option<bool>,
+    agents_error: String,
+    enabled_agents: Option<Vec<String>>,
+    last_agent: Option<String>,
     streaming: bool,
     stream_abort: Option<tokio::task::AbortHandle>,
     stream_started: Option<std::time::Instant>,
@@ -1240,6 +1272,64 @@ fn new_session_record(workspace_id: Option<String>) -> SessionRecord {
         settled_at: None,
         snoozed_until: None,
         auto_settle_disabled: false,
+        agent: None,
+        mode: ChatMode::default(),
+    }
+}
+
+/// Whether the user wants this agent in the composer.
+fn agent_enabled(enabled: Option<&[String]>, agent: &AgentInfo) -> bool {
+    enabled.map_or(agent.is_default, |ids| ids.contains(&agent.id))
+}
+
+/// Agents offered in the composer: the enabled ones that still exist, or the hub's own when
+/// none of them does (another hub, a renamed profile).
+fn offered_agents<'a>(agents: &'a [AgentInfo], enabled: Option<&[String]>) -> Vec<&'a AgentInfo> {
+    let list: Vec<_> = agents
+        .iter()
+        .filter(|a| agent_enabled(enabled, a))
+        .collect();
+    if list.is_empty() {
+        agents.iter().filter(|a| a.is_default).collect()
+    } else {
+        list
+    }
+}
+
+/// What the settings say under an agent's name: its description, or how to make it usable.
+fn agent_note(a: &AgentInfo) -> String {
+    let id = &a.id;
+    match a.status {
+        AgentStatus::NoKey => format!(
+            "Not available: set API_SERVER_KEY in the .env of the \"{id}\" profile on the Hermes machine, then restart Hermes."
+        ),
+        AgentStatus::KeyRefused => format!(
+            "Not available: Hermes refused the API_SERVER_KEY of the \"{id}\" profile. Restart Hermes if the key just changed."
+        ),
+        AgentStatus::NotServed => "Not available: Hermes does not serve this profile. Turn on gateway.multiplex_profiles in its configuration, then restart it.".to_string(),
+        AgentStatus::Offline => "Not available: Hermes did not answer.".to_string(),
+        AgentStatus::Ready if !a.workspace_tools => format!(
+            "{}Cannot open your shared folders yet. On the Hermes machine: hermes -p {id} mcp add ciel --command ciel --args mcp",
+            if a.description.is_empty() {
+                String::new()
+            } else {
+                format!("{}. ", a.description.trim_end_matches('.'))
+            }
+        ),
+        AgentStatus::Ready if a.description.is_empty() => "No description in this profile.".to_string(),
+        AgentStatus::Ready => a.description.clone(),
+    }
+}
+
+/// Layout keys of the composer menus, also what `dropdown_anchor` holds while one is open.
+const MODE_PICKER: &str = "composer-mode-picker";
+const AGENT_PICKER: &str = "composer-agent-picker";
+
+fn mode_hint(mode: ChatMode) -> &'static str {
+    match mode {
+        ChatMode::Ask => "Answers, changes nothing",
+        ChatMode::Plan => "Prepares a plan, changes nothing",
+        ChatMode::Build => "Edits files and runs commands",
     }
 }
 
@@ -1321,6 +1411,11 @@ impl State {
             sessions,
             active_session,
             prompt_queue: VecDeque::new(),
+            agents: Vec::new(),
+            agents_supported: None,
+            agents_error: String::new(),
+            enabled_agents: saved.enabled_agents,
+            last_agent: saved.last_agent,
             streaming: false,
             stream_abort: None,
             stream_started: None,
@@ -1380,7 +1475,98 @@ impl State {
             }
         }
         st.remount_saved(&saved_workspaces);
+        if !st.token_input.text.trim().is_empty() {
+            st.refresh_agents();
+        }
         st
+    }
+
+    fn refresh_agents(&mut self) {
+        let Some(client) = self.client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let res = client.list_agents().await.map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::Agents(res));
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+    }
+
+    fn offered_agents(&self) -> Vec<&AgentInfo> {
+        offered_agents(&self.agents, self.enabled_agents.as_deref())
+    }
+
+    /// Agent of the open session, by name.
+    fn current_agent_name(&self) -> String {
+        self.current_session().agent.clone().unwrap_or_else(|| {
+            self.agents
+                .iter()
+                .find(|a| a.is_default)
+                .map_or_else(|| "default".to_string(), |a| a.id.clone())
+        })
+    }
+
+    /// Adds or removes an agent from the composer; the last one stays.
+    fn toggle_agent(&mut self, id: &str) {
+        let mut ids: Vec<String> = self.offered_agents().iter().map(|a| a.id.clone()).collect();
+        if let Some(pos) = ids.iter().position(|i| i == id) {
+            if ids.len() == 1 {
+                return;
+            }
+            ids.remove(pos);
+        } else {
+            ids.push(id.to_string());
+        }
+        self.enabled_agents = Some(ids);
+        self.persist();
+    }
+
+    /// Picks the agent of the open session. A session that already has messages keeps its
+    /// agent, whose history it is: the choice then opens a new session in the same folder.
+    fn select_agent(&mut self, id: &str) {
+        self.dropdown_anchor = None;
+        if self.current_agent_name() == id {
+            return;
+        }
+        if !self.current_session().messages.is_empty() {
+            if self.streaming {
+                return;
+            }
+            let mode = self.current_session().mode;
+            self.create_session();
+            self.current_session_mut().mode = mode;
+        }
+        self.current_session_mut().agent = Some(id.to_string());
+        self.last_agent = Some(id.to_string());
+        self.persist();
+    }
+
+    fn select_mode(&mut self, mode: ChatMode) {
+        self.dropdown_anchor = None;
+        self.current_session_mut().mode = mode;
+        self.persist();
+    }
+
+    /// Whether the open session ends on a plan the user can have carried out.
+    fn plan_ready(&self) -> bool {
+        !self.streaming
+            && self.current_session().messages.last().is_some_and(|m| {
+                m.role == "Hermes" && m.mode == ChatMode::Plan && !m.content.trim().is_empty()
+            })
+    }
+
+    fn run_plan(&mut self) {
+        if !self.plan_ready() {
+            return;
+        }
+        self.current_session_mut().mode = ChatMode::Build;
+        self.dispatch_prompt("Carry out the plan above.".to_string(), ChatMode::Build);
     }
 
     /// Announces again every workspace the previous run had mounted, keeping its id so the
@@ -1422,6 +1608,8 @@ impl State {
             chat_w: self.chat_w,
             auto_settle_days: self.auto_settle_days,
             setup_done: self.setup_done,
+            enabled_agents: self.enabled_agents.clone(),
+            last_agent: self.last_agent.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(path, json);
@@ -1643,7 +1831,11 @@ impl State {
 
     fn create_session_in(&mut self, workspace_id: Option<String>) {
         self.active_workspace = workspace_id.clone();
-        let rec = new_session_record(workspace_id);
+        let mut rec = new_session_record(workspace_id);
+        rec.agent = self
+            .last_agent
+            .clone()
+            .filter(|id| self.offered_agents().iter().any(|a| &a.id == id));
         self.sessions.insert(0, rec);
         self.active_session = 0;
         self.tab = Tab::Chat;
@@ -2036,6 +2228,33 @@ impl State {
         }
     }
 
+    /// After the folder step: choose the agents when there is a choice, else straight to the chat.
+    fn onboarding_after_folder(&mut self, mounted: Option<String>) {
+        if self.agents.len() > 1 {
+            if let Some(ob) = self.onboarding.as_mut() {
+                ob.step = 3;
+                ob.busy = false;
+                ob.error.clear();
+                ob.mounted = mounted;
+                return;
+            }
+        }
+        self.finish_onboarding(mounted);
+    }
+
+    /// The main button of the current step (also Enter).
+    fn onboarding_next(&mut self) {
+        match self.onboarding.as_ref().map(|o| o.step) {
+            Some(1) => self.onboarding_connect(),
+            Some(2) => self.onboarding_mount(),
+            Some(_) => {
+                let mounted = self.onboarding.as_mut().and_then(|o| o.mounted.take());
+                self.finish_onboarding(mounted);
+            }
+            None => {}
+        }
+    }
+
     /// Leaves the setup assistant; after a mounted folder, open a first chat in it.
     fn finish_onboarding(&mut self, mounted: Option<String>) {
         self.onboarding = None;
@@ -2071,14 +2290,9 @@ impl State {
     }
 
     fn handle_key(&mut self, ev: &KeyEvent) -> bool {
-        if let Some(ob) = &self.onboarding {
-            let step = ob.step;
+        if self.onboarding.is_some() {
             if ev.key == Key::Enter {
-                if step == 1 {
-                    self.onboarding_connect();
-                } else {
-                    self.onboarding_mount();
-                }
+                self.onboarding_next();
             }
             return true;
         }
@@ -2488,11 +2702,13 @@ impl State {
         }
         self.prompt_input = TextEdit::new("");
         if self.streaming {
-            self.prompt_queue.push_back(prompt);
+            let mode = self.current_session().mode;
+            self.prompt_queue.push_back((prompt, mode));
             self.status = format!("Queued ({})", self.prompt_queue.len());
             return;
         }
-        self.dispatch_prompt(prompt);
+        let mode = self.current_session().mode;
+        self.dispatch_prompt(prompt, mode);
     }
 
     fn stop_streaming(&mut self) {
@@ -2505,13 +2721,25 @@ impl State {
         self.persist();
     }
 
-    fn dispatch_prompt(&mut self, prompt: String) {
+    fn dispatch_prompt(&mut self, prompt: String, mode: ChatMode) {
         let Some(client) = self.client() else {
             self.status = "Configure server URL in Settings".to_string();
             return;
         };
+        // An older hub would silently run an Ask or Plan prompt with every right.
+        if mode.read_only() && self.agents_supported != Some(true) {
+            self.status = format!(
+                "Error: the hub has not confirmed it supports {} mode. Update Ciel on the Hermes machine if this persists.",
+                mode.label()
+            );
+            if self.prompt_input.text.is_empty() {
+                self.prompt_input = TextEdit::new(&prompt);
+            }
+            self.refresh_agents();
+            return;
+        }
         let ws = self.active_workspace.clone();
-        let (session_key, session_id) = {
+        let (session_key, session_id, agent) = {
             let sess = self.current_session_mut();
             if sess.messages.is_empty() {
                 sess.title = prompt.chars().take(34).collect();
@@ -2529,6 +2757,7 @@ impl State {
                 duration_s: 0.0,
                 output_tokens: 0,
                 input_tokens: 0,
+                mode,
             });
             sess.messages.push(Message {
                 id: next_id + 1,
@@ -2540,8 +2769,13 @@ impl State {
                 duration_s: 0.0,
                 output_tokens: 0,
                 input_tokens: 0,
+                mode,
             });
-            (sess.key.clone(), sess.session_id.clone())
+            (
+                sess.key.clone(),
+                sess.session_id.clone(),
+                sess.agent.clone(),
+            )
         };
         self.streaming = true;
         self.stream_started = Some(std::time::Instant::now());
@@ -2554,6 +2788,8 @@ impl State {
             session_key: Some(session_key),
             session_id,
             stream: true,
+            agent,
+            mode,
         };
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -2661,12 +2897,20 @@ impl State {
         if !self.title_pending.insert(session_id.clone()) {
             return;
         }
+        let agent = self
+            .sessions
+            .iter()
+            .find(|r| r.session_id.as_ref() == Some(&session_id))
+            .and_then(|r| r.agent.clone());
         let cfg = Config::load().unwrap_or_default();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
             let client = HubClient::new(cfg.server_url, cfg.token);
-            if let Ok(Some(title)) = client.fetch_session_title(&session_id).await {
+            if let Ok(Some(title)) = client
+                .fetch_session_title(&session_id, agent.as_deref())
+                .await
+            {
                 let _ = tx.send(UiEvent::SessionTitle { session_id, title });
                 if let Ok(g) = waker.lock() {
                     if let Some(w) = g.as_ref() {
@@ -2755,6 +2999,7 @@ impl State {
             Ok(_) => {
                 self.status = "Settings saved".to_string();
                 self.refresh_workspaces();
+                self.refresh_agents();
             }
             Err(e) => self.status = format!("Save failed: {e}"),
         }
@@ -2790,6 +3035,12 @@ impl State {
                 UiEvent::Workspaces(Err(e)) => {
                     self.status = format!("Hub error: {e}");
                 }
+                UiEvent::Agents(Ok(list)) => {
+                    self.agents_supported = Some(list.is_some());
+                    self.agents = list.unwrap_or_default();
+                    self.agents_error.clear();
+                }
+                UiEvent::Agents(Err(e)) => self.agents_error = e,
                 UiEvent::Paired(Ok((url, token))) => {
                     let mut cfg = Config::load().unwrap_or_default();
                     cfg.server_url = url.clone();
@@ -2809,6 +3060,7 @@ impl State {
                     }
                     self.status = "Connected".to_string();
                     self.refresh_workspaces();
+                    self.refresh_agents();
                 }
                 UiEvent::Paired(Err(e)) => {
                     if let Some(ob) = self.onboarding.as_mut() {
@@ -2857,7 +3109,7 @@ impl State {
                     self.workspaces.sort_by(|a, b| a.id.cmp(&b.id));
                     self.persist();
                     if onboard_mount {
-                        self.finish_onboarding(Some(mounted_ws_id));
+                        self.onboarding_after_folder(Some(mounted_ws_id));
                     }
                 }
                 UiEvent::Mounted(Err(e)) => {
@@ -2962,8 +3214,8 @@ impl State {
                     }
                     self.persist();
                     self.auto_settle_sessions(now_ts());
-                    if let Some(next) = self.prompt_queue.pop_front() {
-                        self.dispatch_prompt(next);
+                    if let Some((next, mode)) = self.prompt_queue.pop_front() {
+                        self.dispatch_prompt(next, mode);
                     } else {
                         self.status = "Ready".to_string();
                     }
@@ -3484,6 +3736,63 @@ fn setting_row(
         .items_start()
         .child(copy)
         .child(row().key("control").justify_end().child(control))
+}
+
+/// On/off pill of an agent; a locked one shows its state but does not answer.
+fn agent_toggle(id: &str, on: bool, locked: bool, fg: Color, bg: Color, border: Color) -> El {
+    // A locked pill is faded.
+    let fg = if locked { fg.alpha(0.35) } else { fg };
+    let pill = row()
+        .key(format!("agent-toggle-{id}"))
+        .role("switch")
+        .label(format!("{id}: {}", if on { "on" } else { "off" }))
+        .w(34.0)
+        .h(20.0)
+        .px(3.0)
+        .center_y()
+        .radius(10.0)
+        .fill(if on { fg } else { bg })
+        .border(1.0, border);
+    let pill = if on { pill.justify_end() } else { pill };
+    let pill =
+        pill.child(
+            el().size(14.0, 14.0)
+                .radius(7.0)
+                .fill(if on { bg } else { fg.alpha(0.4) }),
+        );
+    if locked {
+        return pill;
+    }
+    let id = id.to_string();
+    pill.cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.toggle_agent(&id))
+}
+
+/// One row per agent of the Hermes installation, for the settings and the setup assistant.
+fn agent_rows(s: &State, fg: Color, muted: Color, bg: Color, border: Color) -> Vec<El> {
+    let offered: Vec<&str> = s.offered_agents().iter().map(|a| a.id.as_str()).collect();
+    s.agents
+        .iter()
+        .map(|a| {
+            let on = offered.contains(&a.id.as_str());
+            let unavailable = !on && a.status != AgentStatus::Ready;
+            // The last one stays on.
+            let locked = on && offered.len() == 1;
+            setting_row(
+                &format!("row-agent-{}", a.id),
+                &a.id,
+                &agent_note(a),
+                fg,
+                muted,
+                if unavailable {
+                    el().child(text("Unavailable").font(LABEL_SM).color(muted))
+                } else {
+                    agent_toggle(&a.id, on, locked, fg, bg, border)
+                },
+                false,
+            )
+        })
+        .collect()
 }
 
 /// Vertically centered compact input field for Settings rows; `secure` masks the value.
@@ -4874,7 +5183,9 @@ fn ob_edit(s: &mut State, field: ObField) -> &mut TextEdit {
 }
 
 /// Full-window setup assistant shown on a fresh install (no token yet) and from Settings.
+#[allow(clippy::too_many_arguments)]
 fn onboarding_screen(
+    s: &State,
     ob: &Onboarding,
     bg: Color,
     border: Color,
@@ -4886,11 +5197,15 @@ fn onboarding_screen(
     let step = ob.step;
     let title = if step == 1 {
         "Connect to your hub"
+    } else if step == 3 {
+        "Choose your agents"
     } else {
         "Share a folder with Hermes"
     };
     let desc = if step == 1 {
         "On the machine that runs Hermes Agent, run \"ciel init\" once. It prints a hub address and a pairing code: enter them below. Ciel tests the connection before saving anything."
+    } else if step == 3 {
+        "Your Hermes installation has several profiles, each with its own model, instructions and memory. The ones you turn on appear in the composer. You can change this later in Settings."
     } else {
         "Choose a folder on this machine for Hermes to work in. The folder stays here; the hub only reaches it through your active mount."
     };
@@ -4922,11 +5237,7 @@ fn onboarding_screen(
                     .color(fg)
                     .on_edit(move |s: &mut State| ob_edit(s, which))
                     .on_submit(|s: &mut State, _| {
-                        if s.onboarding.as_ref().is_some_and(|o| o.step == 1) {
-                            s.onboarding_connect();
-                        } else {
-                            s.onboarding_mount();
-                        }
+                        s.onboarding_next();
                     }),
             )
             .on_mount({
@@ -4941,6 +5252,7 @@ fn onboarding_screen(
     let primary_label = match (step, ob.busy) {
         (1, true) => "Connecting...",
         (1, false) => "Connect",
+        (3, _) => "Start",
         (_, true) => "Mounting...",
         (_, false) => "Share folder",
     };
@@ -4955,11 +5267,7 @@ fn onboarding_screen(
         .fill(fg)
         .hover(fg.alpha(0.88))
         .on_press(|s: &mut State| {
-            if s.onboarding.as_ref().is_some_and(|o| o.step == 1) {
-                s.onboarding_connect();
-            } else {
-                s.onboarding_mount();
-            }
+            s.onboarding_next();
         })
         .child(text(primary_label).font(LABEL_SM).color(bg));
 
@@ -4979,7 +5287,7 @@ fn onboarding_screen(
                 .center()
                 .radius(6.0)
                 .hover(hover_bg)
-                .on_press(|s: &mut State| s.finish_onboarding(None))
+                .on_press(|s: &mut State| s.onboarding_after_folder(None))
                 .child(text("Skip for now").font(LABEL_SM).color(muted)),
         );
     }
@@ -4989,10 +5297,13 @@ fn onboarding_screen(
         .max_w(460.0)
         .gap(14.0)
         .child(
-            text(format!("Ciel setup - step {step} of 2"))
-                .key("ob-step")
-                .font(BADGE)
-                .color(muted),
+            text(format!(
+                "Ciel setup - step {step} of {}",
+                if s.agents.len() > 1 { 3 } else { 2 }
+            ))
+            .key("ob-step")
+            .font(BADGE)
+            .color(muted),
         )
         .child(text(title).key("ob-title").font(TITLE).color(fg))
         .child(text(desc).key("ob-desc").font(LABEL_SM).color(muted).wrap());
@@ -5039,6 +5350,20 @@ fn onboarding_screen(
                             .wrap(),
                     ),
             );
+    } else if step == 3 {
+        body = body.child(
+            settings_card(
+                "ob-agents",
+                hover_bg,
+                border,
+                agent_rows(s, fg, muted, bg, border),
+            )
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            }),
+        );
     } else {
         let mut folder_block = col()
             .key("ob-folder-block")
@@ -5094,6 +5419,11 @@ fn onboarding_screen(
     }
 
     body = body.child(actions);
+    if step == 3 {
+        // The list gives way and scrolls, so the button stays in a short window.
+        let window_h = rune::memo::layout_size("onboarding").map_or(460.0, |z| z[1]);
+        body = body.max_h((window_h - 40.0 - top_inset).max(200.0));
+    }
 
     el().key("onboarding")
         .w_full()
@@ -5122,7 +5452,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Top WindowTitlebar (directly from rune_kit::shell::WindowTitlebar + OpenCode's chrome_insets)
     let insets = cx.chrome_insets();
     if let Some(ob) = &s.onboarding {
-        return onboarding_screen(ob, bg, border, fg, muted, hover_bg, insets.top);
+        return onboarding_screen(s, ob, bg, border, fg, muted, hover_bg, insets.top);
     }
 
     let sidebar_btn = el()
@@ -6128,6 +6458,42 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted));
 
+            let picker_btn = |key: &'static str, label: String| {
+                row()
+                    .key(key)
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(hover_bg)
+                    .press(pressed_bg)
+                    .on_press(move |s: &mut State| s.open_dropdown(key))
+                    .child(text(label).font(LABEL_SM).color(muted))
+                    .child(icon(&ic::CHEVRON_DOWN, 11.0).color(muted))
+            };
+            let mut pickers = row()
+                .key("composer-pickers")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .clip_x()
+                .gap(2.0)
+                .center_y();
+            // A hub without agents ignores modes too: offer neither.
+            if s.agents_supported != Some(false) {
+                pickers = pickers.child(picker_btn(
+                    MODE_PICKER,
+                    s.current_session().mode.label().to_string(),
+                ));
+            }
+            if s.offered_agents().len() > 1 || s.current_session().agent.is_some() {
+                pickers = pickers.child(picker_btn(AGENT_PICKER, s.current_agent_name()));
+            }
+            let pickers = pickers.child(composer_ws_btn);
+
             let action_btn = if s.streaming && !can_send {
                 el().key("stop-btn")
                     .role("button")
@@ -6150,7 +6516,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .pb(10.0)
                 .center_y()
                 .justify_between()
-                .child(composer_ws_btn)
+                .child(pickers)
                 .child(action_btn);
 
             // OpenCode composer surface (`composer/view.rs` `apply_card_surface_in`): fill with
@@ -6192,6 +6558,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .px(16.0)
                         .pb(14.0)
                         .pt(6.0)
+                        .gap(8.0)
+                        .children(s.plan_ready().then(|| {
+                            el().key("run-plan")
+                                .role("button")
+                                .cursor(Cursor::Pointer)
+                                .h(30.0)
+                                .px(12.0)
+                                .center()
+                                .radius(6.0)
+                                .fill(fg)
+                                .hover(fg.alpha(0.88))
+                                .on_press(|s: &mut State| s.run_plan())
+                                .child(text("Carry out this plan").font(LABEL_SM).color(bg))
+                        }))
                         .child(composer_card),
                 )
         }
@@ -6425,6 +6805,46 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ],
             );
 
+            let agents_msg = if !s.agents_error.is_empty() {
+                Some(format!(
+                    "The hub did not list its agents: {}",
+                    s.agents_error
+                ))
+            } else if s.agents_supported == Some(false) {
+                Some(
+                    "This hub is too old to list agents. Update Ciel on the Hermes machine."
+                        .to_string(),
+                )
+            } else if s.agents.is_empty() {
+                Some("Waiting for the hub...".to_string())
+            } else {
+                None
+            };
+            let mut agents_rows = agent_rows(s, fg, muted, bg, border);
+            agents_rows.push(setting_row(
+                "row-agents-refresh",
+                "Agent list",
+                agents_msg.as_deref().unwrap_or(
+                    "These are the profiles of your Hermes installation. The ones turned on appear in the composer.",
+                ),
+                fg,
+                muted,
+                el().key("agents-refresh")
+                    .role("button")
+                    .cursor(Cursor::Pointer)
+                    .h(30.0)
+                    .px(12.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(bg)
+                    .border(1.0, border)
+                    .hover(hover_bg)
+                    .on_press(|s: &mut State| s.refresh_agents())
+                    .child(text("Refresh").font(LABEL_SM).color(fg)),
+                wrap_rows,
+            ));
+            let agents_card = settings_card("settings-agents", surface_raised, border, agents_rows);
+
             let appearance_card = settings_card(
                 "settings-appearance",
                 surface_raised,
@@ -6496,6 +6916,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 SettingsPage::Connection => {
                     ("Connection", settings_section("Connection", fg, conn_card))
                 }
+                SettingsPage::Agents => ("Agents", settings_section("Agents", fg, agents_card)),
                 SettingsPage::Workspace => {
                     ("Workspace", settings_section("Workspace", fg, ws_card))
                 }
@@ -6551,7 +6972,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let cycle = |s: &mut State| {
                     s.settings_page = match s.settings_page {
                         SettingsPage::Appearance => SettingsPage::Connection,
-                        SettingsPage::Connection => SettingsPage::Workspace,
+                        SettingsPage::Connection => SettingsPage::Agents,
+                        SettingsPage::Agents => SettingsPage::Workspace,
                         SettingsPage::Workspace => SettingsPage::Appearance,
                     };
                 };
@@ -6617,6 +7039,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         &ic::SERVER,
                                         "Connection",
                                         SettingsPage::Connection,
+                                    ))
+                                    .child(nav_item(
+                                        "settings-nav-agents",
+                                        &ic::CONSOLE,
+                                        "Agents",
+                                        SettingsPage::Agents,
                                     ))
                                     .child(nav_item(
                                         "settings-nav-workspace",
@@ -7835,7 +8263,91 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let mut rows: Vec<&WorkspaceInfo> = s.workspaces.iter().collect();
             rows.sort_by_key(|w| (s.active_workspace.as_deref() != Some(w.id.as_str())) as u8);
 
-            let mut dd_list = col().key("dd-list").w_full().gap(2.0).px(6.0).pb(6.0);
+            let mut dd_list = col().key("dd-list").w_full().gap(2.0).px(6.0).py(6.0);
+            let choice = |key: String, title: &str, note: &str, current: bool, live: bool| {
+                row()
+                    .key(key)
+                    .role("button")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(title)
+                                    .font(LABEL)
+                                    .color(if live { fg } else { muted })
+                                    .truncate(),
+                            )
+                            .child(text(note).font(LABEL_SM).color(muted).truncate()),
+                    )
+                    .children(current.then(|| icon(&ic::CHECK, 13.0).color(muted)))
+            };
+            if anchor == MODE_PICKER {
+                rows.clear();
+                for mode in ChatMode::ALL {
+                    let current = s.current_session().mode == mode;
+                    dd_list = dd_list.child(
+                        choice(
+                            format!("dd-mode-{}", mode.label()),
+                            mode.label(),
+                            mode_hint(mode),
+                            current,
+                            true,
+                        )
+                        .cursor(Cursor::Pointer)
+                        .hover(hover_bg)
+                        .on_press(move |s: &mut State| s.select_mode(mode)),
+                    );
+                }
+            } else if anchor == AGENT_PICKER {
+                rows.clear();
+                let started = !s.current_session().messages.is_empty();
+                let name = s.current_agent_name();
+                for a in s.offered_agents() {
+                    let ready = a.status == AgentStatus::Ready;
+                    let current = a.id == name;
+                    let note = if ready && started && !current {
+                        "Opens a new session".to_string()
+                    } else {
+                        agent_note(a)
+                    };
+                    let mut item =
+                        choice(format!("dd-agent-{}", a.id), &a.id, &note, current, ready);
+                    if ready {
+                        let id = a.id.clone();
+                        item = item
+                            .cursor(Cursor::Pointer)
+                            .hover(hover_bg)
+                            .on_press(move |s: &mut State| s.select_agent(&id));
+                    }
+                    dd_list = dd_list.child(item);
+                }
+                dd_list = dd_list.child(
+                    choice(
+                        "dd-agent-manage".to_string(),
+                        "Choose agents...",
+                        "Pick which ones appear here",
+                        false,
+                        true,
+                    )
+                    .cursor(Cursor::Pointer)
+                    .hover(hover_bg)
+                    .on_press(|s: &mut State| {
+                        s.dropdown_anchor = None;
+                        s.tab = Tab::Settings;
+                        s.settings_page = SettingsPage::Agents;
+                        s.refresh_agents();
+                    }),
+                );
+            }
             for ws in rows {
                 let id = ws.id.clone();
                 let is_current = s.active_workspace.as_deref() == Some(ws.id.as_str());
@@ -7869,7 +8381,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 dd_list = dd_list.child(rowel);
             }
-            if s.workspaces.is_empty() {
+            if s.workspaces.is_empty() && anchor != MODE_PICKER && anchor != AGENT_PICKER {
                 dd_list = dd_list.child(
                     el().px(8.0)
                         .py(6.0)
@@ -7892,15 +8404,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     color: Color::BLACK.alpha(if dark { 0.5 } else { 0.2 }),
                     ..Shadow::default()
                 })
-                .child(
-                    col()
-                        .w_full()
-                        .min_h(0.0)
-                        .grow(1.0)
-                        .child(dd_list.scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })),
-                );
+                .child(dd_list.shrink().min_h(0.0).scroll(ScrollSpec {
+                    stick_bottom: false,
+                }));
+            // The slot spans the room the menu may use; an upward menu sits at its bottom,
+            // against the trigger, whatever its height.
+            let slot = col().key("dd-slot").w(dw).h(max_h);
+            let slot = if dy < ay { slot.justify_end() } else { slot };
+            let slot = slot.child(card);
             let scrim = el()
                 .key("dd-scrim")
                 .absolute(0.0, 0.0)
@@ -7910,7 +8421,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .on_secondary_press(|s: &mut State, _: PointerPress, _: &mut Tx| {
                     s.dropdown_anchor = None
                 });
-            layered = layered.child(scrim).child(card.absolute(dx, dy));
+            layered = layered.child(scrim).child(slot.absolute(dx, dy));
         }
     }
 
@@ -7962,6 +8473,44 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     layered
 }
 
+/// Agents of an imaginary installation, one per state the interface has to show.
+fn demo_agents(s: &mut State) {
+    let mk = |id: &str, description: &str, workspace_tools: bool, status: AgentStatus| AgentInfo {
+        id: id.to_string(),
+        description: description.to_string(),
+        is_default: id == "default",
+        workspace_tools,
+        status,
+    };
+    s.dark_override = Some(true);
+    s.onboarding = None;
+    s.agents = vec![
+        mk("default", "General assistant", true, AgentStatus::Ready),
+        mk("coder", "Writes and reviews code", true, AgentStatus::Ready),
+        mk("research", "Reads the web", false, AgentStatus::Ready),
+        mk("writer", "", false, AgentStatus::NoKey),
+    ];
+    s.agents_supported = Some(true);
+    s.enabled_agents = Some(vec!["default".to_string(), "coder".to_string()]);
+    let mut rec = new_session_record(None);
+    rec.mode = ChatMode::Plan;
+    rec.messages = vec![Message {
+        id: 0,
+        role: "Hermes".to_string(),
+        content: "1. Add the field to `config.rs`\n2. Read it in `hub.rs`\n3. Run the tests"
+            .to_string(),
+        media: Vec::new(),
+        tools: Vec::new(),
+        reasoning: String::new(),
+        duration_s: 3.0,
+        output_tokens: 40,
+        input_tokens: 900,
+        mode: ChatMode::Plan,
+    }];
+    s.sessions = vec![rec];
+    s.active_session = 0;
+}
+
 fn main() {
     let mut spec = AppSpec::new("Ciel", (1220.0, 760.0), State::new, view);
     // The setup assistant's tallest screen (step 2 with the iCloud notice and an error) is
@@ -7992,6 +8541,8 @@ fn main() {
                 settled_at: None,
                 snoozed_until: None,
                 auto_settle_disabled: false,
+                agent: None,
+                mode: ChatMode::default(),
                 messages: vec![
                     Message {
                         id: 0,
@@ -8003,6 +8554,7 @@ fn main() {
                         duration_s: 0.0,
                         output_tokens: 0,
                         input_tokens: 0,
+                        mode: ChatMode::default(),
                     },
                     Message {
                         id: 1,
@@ -8014,6 +8566,7 @@ fn main() {
                         duration_s: 2.4,
                         output_tokens: 118,
                         input_tokens: 4200,
+                        mode: ChatMode::default(),
                     },
                 ],
             }];
@@ -8077,6 +8630,25 @@ fn main() {
             s.mount_input = TextEdit::new("~/dev/project");
             s.status = "Connected · 1 workspace(s)".to_string();
         }),
+        ("agents", |s: &mut State| {
+            demo_agents(s);
+            s.tab = Tab::Settings;
+            s.settings_page = SettingsPage::Agents;
+        }),
+        ("agent-menu", |s: &mut State| {
+            demo_agents(s);
+            s.dropdown_anchor = Some(AGENT_PICKER);
+        }),
+        ("mode-menu", |s: &mut State| {
+            demo_agents(s);
+            s.dropdown_anchor = Some(MODE_PICKER);
+        }),
+        ("onboarding-agents", |s: &mut State| {
+            demo_agents(s);
+            let mut ob = Onboarding::new(&Config::default());
+            ob.step = 3;
+            s.onboarding = Some(ob);
+        }),
         ("settle", |s: &mut State| {
             s.dark_override = Some(true);
             s.workspaces = vec![WorkspaceInfo {
@@ -8101,6 +8673,8 @@ fn main() {
                 settled_at: None,
                 snoozed_until: None,
                 auto_settle_disabled: false,
+                agent: None,
+                mode: ChatMode::default(),
             };
             let mut snoozed = mk("demo-snoozed", "Review PR #42 diff", now - 3_600);
             snoozed.snoozed_until = Some(now + 2 * 3_600);
@@ -8282,6 +8856,7 @@ mod term_tests {
             duration_s: 1.0,
             output_tokens,
             input_tokens,
+            mode: ChatMode::default(),
         };
         assert_eq!(context_total_tokens(&msg("x", 4200, 118)), 4318);
         assert_eq!(context_total_tokens(&msg("", 4200, 118)), 4318);
@@ -8312,6 +8887,44 @@ mod term_tests {
 }
 
 #[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    fn agent(id: &str, is_default: bool) -> AgentInfo {
+        AgentInfo {
+            id: id.to_string(),
+            description: String::new(),
+            is_default,
+            workspace_tools: true,
+            status: AgentStatus::Ready,
+        }
+    }
+
+    #[test]
+    fn offered_agents_follow_the_choice_and_never_end_up_empty() {
+        let all = [agent("main", true), agent("coder", false)];
+        let ids = |enabled: Option<&[String]>| -> Vec<String> {
+            offered_agents(&all, enabled)
+                .iter()
+                .map(|a| a.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(None), ["main"]);
+        assert_eq!(ids(Some(&["coder".to_string()])), ["coder"]);
+        assert_eq!(ids(Some(&["deleted".to_string()])), ["main"]);
+    }
+
+    /// A state file written before agents existed still loads.
+    #[test]
+    fn old_sessions_load_without_agent_or_mode() {
+        let raw = r#"{"key":"k","title":"t","session_id":null,"workspace_id":null,"messages":[]}"#;
+        let rec: SessionRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(rec.agent, None);
+        assert_eq!(rec.mode, ChatMode::Build);
+    }
+}
+
+#[cfg(test)]
 mod settle_tests {
     use super::*;
 
@@ -8326,6 +8939,8 @@ mod settle_tests {
             settled_at: None,
             snoozed_until: None,
             auto_settle_disabled: false,
+            agent: None,
+            mode: ChatMode::default(),
         }
     }
 

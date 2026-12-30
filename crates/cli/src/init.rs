@@ -7,8 +7,11 @@
 //! saves the server itself instead of us hand-editing its config.
 
 use anyhow::{anyhow, bail, Context, Result};
-use ciel_core::{config::Config, pairing};
-use std::collections::HashMap;
+use ciel_core::{
+    agents::{discover_profiles, hermes_root, parse_env_file, HermesProfile},
+    config::Config,
+    pairing,
+};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,78 +28,6 @@ pub struct InitArgs {
     pub rotate_pair: bool,
 }
 
-/// One Hermes installation the hub can attach to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HermesTarget {
-    /// Profile name as `hermes --profile` calls it ("default" for the root installation).
-    profile: String,
-    /// Directory holding config.yaml, .env and state.db.
-    dir: PathBuf,
-}
-
-fn hermes_home() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("HERMES_HOME") {
-        let p = PathBuf::from(h);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let p = PathBuf::from(std::env::var_os("HOME")?).join(".hermes");
-    p.is_dir().then_some(p)
-}
-
-/// Every Hermes profile under `home`: the root installation and `profiles/*`.
-fn discover_targets(home: &Path) -> Vec<HermesTarget> {
-    let mut out = Vec::new();
-    if home.join("config.yaml").is_file() {
-        out.push(HermesTarget {
-            profile: "default".to_string(),
-            dir: home.to_path_buf(),
-        });
-    }
-    if let Ok(entries) = std::fs::read_dir(home.join("profiles")) {
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().join("config.yaml").is_file())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        names.sort();
-        for name in names {
-            out.push(HermesTarget {
-                profile: name.clone(),
-                dir: home.join("profiles").join(name),
-            });
-        }
-    }
-    out
-}
-
-/// Parses a `.env` file (KEY=VALUE lines, `export ` prefix and quotes tolerated).
-fn parse_env_file(path: &Path) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return out;
-    };
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
-        out.insert(key.trim().to_string(), value.to_string());
-    }
-    out
-}
-
 /// What the hub needs from the Hermes installation it sits next to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HermesSettings {
@@ -105,7 +36,7 @@ struct HermesSettings {
     hermes_db: Option<String>,
 }
 
-fn hermes_settings_for(target: &HermesTarget) -> HermesSettings {
+fn hermes_settings_for(target: &HermesProfile) -> HermesSettings {
     let env = parse_env_file(&target.dir.join(".env"));
     let port = env
         .get("API_SERVER_PORT")
@@ -486,12 +417,12 @@ fn which(bin: &str) -> Option<PathBuf> {
 }
 
 pub async fn run(args: InitArgs) -> Result<()> {
-    let home = hermes_home().ok_or_else(|| {
+    let home = hermes_root().ok_or_else(|| {
         anyhow!(
             "Hermes Agent not found (~/.hermes is missing). Install Hermes first: this hub lives next to it."
         )
     })?;
-    let targets = discover_targets(&home);
+    let targets = discover_profiles(&home);
     if targets.is_empty() {
         bail!(
             "no Hermes profile found under {} (expected config.yaml there or in profiles/<name>/)",
@@ -501,7 +432,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
     let target = match args.profile.as_deref() {
         Some(name) => targets
             .iter()
-            .find(|t| t.profile == name)
+            .find(|t| t.name == name)
             .cloned()
             .ok_or_else(|| anyhow!("unknown Hermes profile `{name}`"))?,
         None if targets.len() == 1 => targets[0].clone(),
@@ -511,7 +442,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
             } else {
                 println!("  Hermes profiles found:");
                 for (i, t) in targets.iter().enumerate() {
-                    println!("    {}) {}", i + 1, t.profile);
+                    println!("    {}) {}", i + 1, t.name);
                 }
                 let pick = ask("Profile to attach the hub to", "1", false)?;
                 let idx = pick.parse::<usize>().unwrap_or(1).saturating_sub(1);
@@ -525,7 +456,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
     let settings = hermes_settings_for(&target);
 
     println!("Ciel setup");
-    println!("  Hermes profile : {}", target.profile);
+    println!("  Hermes profile : {}", target.name);
     println!("  Hermes dir     : {}", target.dir.display());
     println!("  Hermes API     : {}", settings.hermes_url);
     println!(
@@ -711,8 +642,8 @@ mod tests {
     fn settings_fall_back_to_the_default_port_and_skip_missing_db() {
         let dir = std::env::temp_dir().join(format!("ciel-init-{}", uuid_like()));
         std::fs::create_dir_all(&dir).unwrap();
-        let target = HermesTarget {
-            profile: "default".to_string(),
+        let target = HermesProfile {
+            name: "default".to_string(),
             dir: dir.clone(),
         };
         let s = hermes_settings_for(&target);
@@ -733,9 +664,9 @@ mod tests {
         std::fs::write(home.join("config.yaml"), "").unwrap();
         std::fs::write(home.join("profiles").join("b").join("config.yaml"), "").unwrap();
         std::fs::write(home.join("profiles").join("a").join("config.yaml"), "").unwrap();
-        let names: Vec<String> = discover_targets(&home)
+        let names: Vec<String> = discover_profiles(&home)
             .into_iter()
-            .map(|t| t.profile)
+            .map(|t| t.name)
             .collect();
         assert_eq!(names, vec!["default", "a", "b"]);
         let _ = std::fs::remove_dir_all(&home);

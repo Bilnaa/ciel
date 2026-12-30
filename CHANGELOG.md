@@ -6,7 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ### Added
 
+- Agents: the composer can talk to any profile of the Hermes installation. The list is read live from the hub (`GET /agents`); the setup assistant and Settings → Agents choose which ones appear.
+- Ask, Plan and Build modes, chosen for each message. During an Ask or Plan round the hub refuses writes, patches and commands on shared folders. A finished plan can be carried out with one button.
 - On Linux, `ciel init` warns when lingering is off for the user: systemd then stops the hub at logout and only starts it at the next login. The README gives the command to turn it on.
+
+### Fixed
+
+- The workspace menu of the composer opened with no height, so nothing showed.
 
 ## [2.1.0] - 2026-12-30
 

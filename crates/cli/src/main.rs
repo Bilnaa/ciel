@@ -129,6 +129,7 @@ async fn main() -> Result<()> {
                 hermes_db: hermes_db.or_else(|| cfg.hermes_db.map(PathBuf::from)),
                 echo_mode: echo,
                 state_dir: None,
+                hermes_home: ciel_core::agents::hermes_root(),
             };
             serve(&host, port, hub_cfg).await?;
         }
@@ -248,6 +249,8 @@ async fn main() -> Result<()> {
                     session_key: Some(ws.id.clone()),
                     session_id: None,
                     stream: true,
+                    agent: None,
+                    mode: Default::default(),
                 };
                 client
                     .chat_stream(&req, |ev| match ev {
@@ -293,6 +296,8 @@ async fn main() -> Result<()> {
                     session_key: Some(ws.id.clone()),
                     session_id: session_id.clone(),
                     stream: true,
+                    agent: None,
+                    mode: Default::default(),
                 };
                 match client
                     .chat_stream(&req, |ev| match ev {

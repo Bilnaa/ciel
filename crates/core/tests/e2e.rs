@@ -16,6 +16,7 @@ async fn test_hub_mount_call_and_sse_chat() {
         hermes_db: None,
         echo_mode: true,
         state_dir: None,
+        hermes_home: None,
     };
     let state = HubState::new(cfg);
     let app = router(state);
@@ -92,6 +93,8 @@ async fn test_hub_mount_call_and_sse_chat() {
                 session_key: Some("s1".to_string()),
                 session_id: None,
                 stream: true,
+                agent: None,
+                mode: Default::default(),
             },
             |ev| {
                 if let ChatEvent::Delta { content } = ev {
@@ -121,6 +124,7 @@ async fn test_chat_round_resumes_after_drop() {
         hermes_db: None,
         echo_mode: true,
         state_dir: None,
+        hermes_home: None,
     };
     let app = router(HubState::new(cfg));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -209,6 +213,7 @@ async fn test_mount_loop_re_registers_after_hub_restart() {
         hermes_db: None,
         echo_mode: true,
         state_dir: None,
+        hermes_home: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -362,6 +367,8 @@ async fn test_client_resumes_chat_stream_after_drop() {
                 session_key: Some("c".to_string()),
                 session_id: None,
                 stream: true,
+                agent: None,
+                mode: Default::default(),
             },
             |ev| {
                 events.push(match ev {
@@ -402,6 +409,7 @@ async fn test_workspace_rename_wins_over_register_and_persists() {
         hermes_db: None,
         echo_mode: true,
         state_dir: Some(state_dir.clone()),
+        hermes_home: None,
     };
     let state = HubState::new(cfg);
     let app = router(state);
@@ -460,6 +468,7 @@ async fn test_linked_folders_reach_the_mount() {
         hermes_db: None,
         echo_mode: true,
         state_dir: Some(state_dir.clone()),
+        hermes_home: None,
     };
     let state = HubState::new(cfg);
     let app = router(state);
