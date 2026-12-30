@@ -1,0 +1,455 @@
+//! Session list: open, close, settle and snooze.
+
+use crate::model::{new_session_record, now_ts, ContextMenuTarget, SessionRecord, Tab, UiEvent};
+use crate::state::State;
+
+/// Auto-settle rule: a session untouched for `days` days settles itself, unless auto-settle is
+/// off (`days == 0`), the user opted it out, it is already settled or snoozed, or a run in
+/// progress protects it.
+pub(crate) fn auto_settle_due(sess: &SessionRecord, now: i64, days: u32, protected: bool) -> bool {
+    days > 0
+        && sess.settled_at.is_none()
+        && !sess.auto_settle_disabled
+        && sess.snoozed_until.is_none()
+        && !protected
+        && sess.updated_at <= now - i64::from(days) * 86_400
+}
+
+/// How long the sidebar offers to undo a settle or a snooze, in seconds.
+pub(crate) const UNDO_WINDOW_S: f64 = 8.0;
+
+/// The last settle or snooze, still undoable: the sessions it moved with their previous
+/// settled/snoozed stamps. Mirrors T3 Code's sidebar undo notice.
+pub(crate) struct UndoNotice {
+    pub(crate) label: String,
+    pub(crate) prev: Vec<(String, Option<i64>, Option<i64>)>,
+    pub(crate) at: std::time::Instant,
+}
+
+/// Snooze choices after T3 Code's default presets: in an hour, in three hours, tonight 18:00
+/// (or in an hour when it is already past), tomorrow 09:00, next Monday 09:00.
+pub(crate) fn snooze_presets(now: i64) -> Vec<(String, i64)> {
+    use chrono::{Datelike, Duration, Local, TimeZone, Weekday};
+    let at = Local
+        .timestamp_opt(now, 0)
+        .single()
+        .unwrap_or_else(Local::now);
+    let tonight = at.date_naive().and_hms_opt(18, 0, 0).unwrap();
+    let tonight = if tonight <= at.naive_local() {
+        at + Duration::hours(1)
+    } else {
+        Local.from_local_datetime(&tonight).single().unwrap_or(at)
+    };
+    let tomorrow = Local
+        .from_local_datetime(
+            &(at.date_naive() + Duration::days(1))
+                .and_hms_opt(9, 0, 0)
+                .unwrap(),
+        )
+        .single()
+        .unwrap_or(at + Duration::hours(24));
+    let days_to_monday = i64::from(
+        (Weekday::Mon.num_days_from_monday() + 7 - at.weekday().num_days_from_monday()) % 7,
+    );
+    let days_to_monday = if days_to_monday == 0 {
+        7
+    } else {
+        days_to_monday
+    };
+    let monday = Local
+        .from_local_datetime(
+            &(at.date_naive() + Duration::days(days_to_monday))
+                .and_hms_opt(9, 0, 0)
+                .unwrap(),
+        )
+        .single()
+        .unwrap_or(at + Duration::days(days_to_monday));
+    vec![
+        (
+            "In 1 hour".to_string(),
+            (at + Duration::hours(1)).timestamp(),
+        ),
+        (
+            "In 3 hours".to_string(),
+            (at + Duration::hours(3)).timestamp(),
+        ),
+        ("Tonight, 18:00".to_string(), tonight.timestamp()),
+        ("Tomorrow, 09:00".to_string(), tomorrow.timestamp()),
+        ("Monday, 09:00".to_string(), monday.timestamp()),
+    ]
+}
+
+impl State {
+    pub(crate) fn current_session(&self) -> &SessionRecord {
+        &self.sessions[self.active_session]
+    }
+
+    pub(crate) fn current_session_mut(&mut self) -> &mut SessionRecord {
+        &mut self.sessions[self.active_session]
+    }
+
+    /// A session belongs to the active list when neither settled nor still snoozed.
+    pub(crate) fn is_active_session(sess: &SessionRecord, now: i64) -> bool {
+        sess.settled_at.is_none() && !sess.snoozed_until.is_some_and(|until| until > now)
+    }
+
+    /// Snoozes that ran out bring their session back to the active list.
+    pub(crate) fn wake_due_snoozes(&mut self, now: i64) -> bool {
+        let mut changed = false;
+        for sess in &mut self.sessions {
+            if sess.snoozed_until.is_some_and(|until| until <= now) {
+                sess.snoozed_until = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Auto-settle, after T3 Code's `sidebarAutoSettleAfterDays`: a session left untouched
+    /// that many days settles itself. A run in progress keeps its session, and a session with
+    /// auto-settle turned off is left alone.
+    pub(crate) fn auto_settle_sessions(&mut self, now: i64) -> bool {
+        let busy = self.streaming_idx();
+        let mut changed = false;
+        for (idx, sess) in self.sessions.iter_mut().enumerate() {
+            if auto_settle_due(sess, now, self.auto_settle_days, busy == Some(idx)) {
+                sess.settled_at = Some(now);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Keeps the sessions that just moved for `UNDO_WINDOW_S` seconds, then forgets them.
+    pub(crate) fn offer_undo(
+        &mut self,
+        label: &str,
+        prev: Vec<(String, Option<i64>, Option<i64>)>,
+    ) {
+        if prev.is_empty() {
+            return;
+        }
+        let count = prev.len();
+        let text = if count > 1 {
+            format!("{label} {count}")
+        } else {
+            label.to_string()
+        };
+        self.undo_notice = Some(UndoNotice {
+            label: text,
+            prev,
+            at: std::time::Instant::now(),
+        });
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(UNDO_WINDOW_S)).await;
+            let _ = tx.send(UiEvent::UndoExpired);
+            if let Ok(g) = waker.lock() {
+                if let Some(w) = g.as_ref() {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn undo_last(&mut self) {
+        let Some(notice) = self.undo_notice.take() else {
+            return;
+        };
+        for (key, settled_at, snoozed_until) in notice.prev {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| s.key == key) {
+                sess.settled_at = settled_at;
+                sess.snoozed_until = snoozed_until;
+            }
+        }
+        self.persist();
+    }
+
+    /// Settle sessions (T3 Code's `thread.settle`): they leave the active list for the
+    /// Settled shelf. A run in progress keeps its session, and an undo is offered.
+    pub(crate) fn settle_sessions(&mut self, idxs: &[usize], now: i64) {
+        let busy = self.streaming_idx();
+        let mut prev = Vec::new();
+        let mut single = String::new();
+        for &idx in idxs {
+            let Some(sess) = self.sessions.get_mut(idx) else {
+                continue;
+            };
+            if sess.settled_at.is_some() || busy == Some(idx) {
+                continue;
+            }
+            single = sess.title.clone();
+            prev.push((sess.key.clone(), sess.settled_at, sess.snoozed_until));
+            sess.settled_at = Some(now);
+            sess.snoozed_until = None;
+        }
+        let label = if prev.len() == 1 {
+            format!("Settled \u{201c}{single}\u{201d}")
+        } else {
+            "Settled".to_string()
+        };
+        self.offer_undo(&label, prev);
+        self.persist();
+    }
+
+    /// Settle the session open in the chat, then open the next active one. T3 Code's
+    /// `settleAndAdvance`.
+    pub(crate) fn settle_and_advance(&mut self) {
+        let now = now_ts();
+        let idx = self.active_session;
+        if idx >= self.sessions.len()
+            || self.streaming_here()
+            || self.sessions[idx].settled_at.is_some()
+        {
+            return;
+        }
+        self.settle_sessions(&[idx], now);
+        let n = self.sessions.len();
+        for step in 1..n {
+            let cand = (idx + step) % n;
+            if Self::is_active_session(&self.sessions[cand], now) {
+                self.active_session = cand;
+                self.active_workspace = self.sessions[cand].workspace_id.clone();
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn unsettle_session(&mut self, idx: usize) {
+        if let Some(sess) = self.sessions.get_mut(idx) {
+            if sess.settled_at.take().is_some() {
+                self.persist();
+            }
+        }
+    }
+
+    pub(crate) fn snooze_sessions(&mut self, idxs: &[usize], until: i64) {
+        let busy = self.streaming_idx();
+        let mut prev = Vec::new();
+        let mut single = String::new();
+        for &idx in idxs {
+            let Some(sess) = self.sessions.get_mut(idx) else {
+                continue;
+            };
+            if sess.settled_at.is_some() || busy == Some(idx) {
+                continue;
+            }
+            single = sess.title.clone();
+            prev.push((sess.key.clone(), sess.settled_at, sess.snoozed_until));
+            sess.snoozed_until = Some(until);
+        }
+        let label = if prev.len() == 1 {
+            format!("Snoozed \u{201c}{single}\u{201d}")
+        } else {
+            "Snoozed".to_string()
+        };
+        self.offer_undo(&label, prev);
+        self.persist();
+    }
+
+    pub(crate) fn unsnooze_session(&mut self, idx: usize) {
+        if let Some(sess) = self.sessions.get_mut(idx) {
+            if sess.snoozed_until.take().is_some() {
+                self.persist();
+            }
+        }
+    }
+
+    /// Opens the snooze submenu at the current context-menu anchor.
+    pub(crate) fn snooze_menu(&mut self, idxs: Vec<usize>) {
+        if let Some((x, y, _)) = self.context_menu {
+            self.context_menu = Some((x, y, ContextMenuTarget::SnoozeMenu(idxs)));
+        }
+    }
+
+    pub(crate) fn toggle_auto_settle(&mut self, idx: usize) {
+        if let Some(sess) = self.sessions.get_mut(idx) {
+            sess.auto_settle_disabled = !sess.auto_settle_disabled;
+            self.persist();
+        }
+    }
+
+    /// Sessions on the two shelves of the sidebar: (snoozed, settled) indexes.
+    pub(crate) fn shelf_indexes(&self, now: i64) -> (Vec<usize>, Vec<usize>) {
+        let mut snoozed = Vec::new();
+        let mut settled = Vec::new();
+        for (idx, sess) in self.sessions.iter().enumerate() {
+            if sess.settled_at.is_some() {
+                settled.push(idx);
+            } else if sess.snoozed_until.is_some_and(|until| until > now) {
+                snoozed.push(idx);
+            }
+        }
+        (snoozed, settled)
+    }
+
+    pub(crate) fn create_session(&mut self) {
+        self.create_session_in(self.active_workspace.clone());
+    }
+
+    pub(crate) fn create_session_in(&mut self, workspace_id: Option<String>) {
+        self.active_workspace = workspace_id.clone();
+        let mut rec = new_session_record(workspace_id);
+        rec.mode = self.current_session().mode;
+        self.sessions.insert(0, rec);
+        self.active_session = 0;
+        self.tab = Tab::Chat;
+        self.picker_open = false;
+        self.status = "Ready".to_string();
+        self.persist();
+    }
+
+    pub(crate) fn close_session(&mut self, idx: usize) {
+        if self.sessions.len() <= 1 || idx >= self.sessions.len() {
+            return;
+        }
+        if self.streaming_idx() == Some(idx) {
+            self.stop_streaming();
+        }
+        self.sessions.remove(idx);
+        let sessions = &self.sessions;
+        self.prompt_queue
+            .retain(|q| sessions.iter().any(|s| s.key == q.session));
+        self.selected_sessions.clear();
+        self.selection_anchor = None;
+        if self.active_session >= self.sessions.len() {
+            self.active_session = self.sessions.len() - 1;
+        }
+        self.persist();
+    }
+
+    pub(crate) fn close_selected_sessions(&mut self) {
+        if self.selected_sessions.is_empty() {
+            return;
+        }
+        let mut to_remove: Vec<usize> = self
+            .selected_sessions
+            .iter()
+            .copied()
+            .filter(|&i| i < self.sessions.len())
+            .collect();
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        // Keep at least one session
+        if to_remove.len() >= self.sessions.len() {
+            to_remove.pop();
+        }
+        for idx in to_remove.into_iter().rev() {
+            if self.streaming_idx() == Some(idx) {
+                self.stop_streaming();
+            }
+            self.sessions.remove(idx);
+        }
+        let sessions = &self.sessions;
+        self.prompt_queue
+            .retain(|q| sessions.iter().any(|s| s.key == q.session));
+        self.selected_sessions.clear();
+        self.selection_anchor = None;
+        if self.active_session >= self.sessions.len() {
+            self.active_session = self.sessions.len().saturating_sub(1);
+        }
+        self.persist();
+    }
+
+    pub(crate) fn click_session(&mut self, idx: usize, shift: bool, cmd: bool) {
+        if shift {
+            let anchor = self.selection_anchor.unwrap_or(self.active_session);
+            let (lo, hi) = if anchor <= idx {
+                (anchor, idx)
+            } else {
+                (idx, anchor)
+            };
+            self.selected_sessions.clear();
+            for i in lo..=hi {
+                if i < self.sessions.len() {
+                    self.selected_sessions.insert(i);
+                }
+            }
+            self.selection_anchor = Some(anchor);
+        } else if cmd {
+            if self.selected_sessions.is_empty() {
+                self.selected_sessions.insert(self.active_session);
+            }
+            if !self.selected_sessions.remove(&idx) {
+                self.selected_sessions.insert(idx);
+            }
+            self.selection_anchor = Some(idx);
+        } else {
+            self.selected_sessions.clear();
+            self.selection_anchor = Some(idx);
+            self.active_session = idx;
+            self.tab = Tab::Chat;
+            self.sync_media();
+            self.sync_titles();
+            if let Some(wid) = self.sessions[idx].workspace_id.clone() {
+                self.active_workspace = Some(wid);
+            }
+            self.persist();
+        }
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use crate::model::SessionRecord;
+    use crate::sessions::{auto_settle_due, snooze_presets};
+    use ciel_core::protocol::ChatMode;
+
+    fn sess(updated_at: i64) -> SessionRecord {
+        SessionRecord {
+            key: "k".to_string(),
+            title: "t".to_string(),
+            session_id: None,
+            workspace_id: None,
+            messages: Vec::new(),
+            updated_at,
+            settled_at: None,
+            snoozed_until: None,
+            auto_settle_disabled: false,
+            agent: None,
+            mode: ChatMode::default(),
+        }
+    }
+
+    /// T3 Code's rule (`sidebarAutoSettleAfterDays`, 7 days by default): a session untouched
+    /// for that long settles itself; opt-out, snooze, settled state and a live run win.
+    #[test]
+    fn auto_settle_follows_t3_code() {
+        let now = 1_000_000_000;
+        let day = 86_400;
+        assert!(auto_settle_due(&sess(now - 8 * day), now, 7, false));
+        assert!(!auto_settle_due(&sess(now - 6 * day), now, 7, false));
+        assert!(!auto_settle_due(&sess(now - 8 * day), now, 0, false));
+        let mut s = sess(now - 8 * day);
+        s.auto_settle_disabled = true;
+        assert!(!auto_settle_due(&s, now, 7, false));
+        let mut s = sess(now - 8 * day);
+        s.settled_at = Some(now - day);
+        assert!(!auto_settle_due(&s, now, 7, false));
+        let mut s = sess(now - 8 * day);
+        s.snoozed_until = Some(now + day);
+        assert!(!auto_settle_due(&s, now, 7, false));
+        assert!(!auto_settle_due(&sess(now - 8 * day), now, 7, true));
+    }
+
+    /// The snooze presets: in an hour, in three hours, tonight, tomorrow 09:00 and Monday
+    /// 09:00, all in the future.
+    #[test]
+    fn snooze_presets_match_t3_code() {
+        use chrono::{Datelike, Local, TimeZone, Timelike, Weekday};
+        let now = Local::now().timestamp();
+        let presets = snooze_presets(now);
+        assert_eq!(presets.len(), 5);
+        assert_eq!(presets[0].0, "In 1 hour");
+        assert_eq!(presets[0].1, now + 3_600);
+        assert_eq!(presets[1].0, "In 3 hours");
+        assert_eq!(presets[1].1, now + 3 * 3_600);
+        assert!(presets.iter().all(|(_, at)| *at > now));
+        let monday = Local.timestamp_opt(presets[4].1, 0).single().unwrap();
+        assert_eq!(monday.weekday(), Weekday::Mon);
+        assert_eq!(monday.hour(), 9);
+        let tomorrow = Local.timestamp_opt(presets[3].1, 0).single().unwrap();
+        assert_eq!(tomorrow.hour(), 9);
+    }
+}
