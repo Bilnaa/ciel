@@ -10,7 +10,7 @@ labels: bug
 
 **Setup** (fill in what applies)
 
-- Hermes Desk version or commit:
+- Ciel version or commit:
 - Side: hub / CLI / MCP / desktop app (macOS version):
 - Hermes Agent version:
 - Workspace OS and path (if the bug is in an executor tool):

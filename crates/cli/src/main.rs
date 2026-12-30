@@ -1,6 +1,5 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
-use hermes_desk_core::{
+use ciel_core::{
     client::{run_mount_loop, HubClient},
     config::Config,
     executor::Executor,
@@ -8,6 +7,7 @@ use hermes_desk_core::{
     mcp,
     protocol::{ChatEvent, ChatRequest, RegisterRequest},
 };
+use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 #[derive(Parser)]
 #[command(
-    name = "hermes-desk",
+    name = "ciel",
     version,
     about = "Remote workspace & desktop bridge for Hermes Agent"
 )]

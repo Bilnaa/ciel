@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// Hermes Desk application icon: a four-point sparkle star flanked by two
+// Ciel application icon: a four-point sparkle star flanked by two
 // rising feathered wings, in ice blue on a midnight squircle.
 // Pure CoreGraphics Bezier geometry.
 // Usage: swift scripts/gen_macos_icon.swift [out.png]

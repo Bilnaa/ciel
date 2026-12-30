@@ -243,7 +243,7 @@ pub async fn serve(host: &str, port: u16, cfg: HubConfig) -> Result<()> {
     let app = router(state);
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    eprintln!("hermes-desk hub listening on http://{addr}");
+    eprintln!("ciel hub listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -313,7 +313,7 @@ async fn rename_workspace(
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Err(e) = std::fs::write(&state.names_file, raw) {
-                eprintln!("hermes-desk: could not save workspace names: {e}");
+                eprintln!("ciel: could not save workspace names: {e}");
             }
         }
     }
@@ -376,7 +376,7 @@ async fn set_workspace_folders(
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Err(e) = std::fs::write(&state.folders_file, raw) {
-                eprintln!("hermes-desk: could not save workspace folders: {e}");
+                eprintln!("ciel: could not save workspace folders: {e}");
             }
         }
     }

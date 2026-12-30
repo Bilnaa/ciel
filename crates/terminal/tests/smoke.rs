@@ -1,4 +1,4 @@
-use hermes_desk_terminal::{GridPoint, SelectionOp, TerminalTheme, VtCore};
+use ciel_terminal::{GridPoint, SelectionOp, TerminalTheme, VtCore};
 
 fn screen(core: &mut VtCore) -> String {
     let snap = core.snapshot();
@@ -22,13 +22,13 @@ fn scrollback_and_selection() {
     core.feed(input.as_bytes());
     let bottom = screen(&mut core);
     assert!(bottom.contains("line 99"), "bottom: {bottom}");
-    core.scroll(hermes_desk_terminal::ScrollOp::Delta(-50));
+    core.scroll(ciel_terminal::ScrollOp::Delta(-50));
     let scrolled = screen(&mut core);
     assert!(
         !scrolled.contains("line 99"),
         "scroll did not move: {scrolled}"
     );
-    core.scroll(hermes_desk_terminal::ScrollOp::Bottom);
+    core.scroll(ciel_terminal::ScrollOp::Bottom);
 
     core.select(SelectionOp::Range {
         start: GridPoint::Viewport { col: 0, row: 8 },
@@ -46,17 +46,17 @@ fn scrollback_and_selection() {
     assert!((4..=5).contains(&selected), "selected cells: {selected}");
 
     // New output must not yank a scrolled-up viewport back to the bottom.
-    core.scroll(hermes_desk_terminal::ScrollOp::Delta(-50));
+    core.scroll(ciel_terminal::ScrollOp::Delta(-50));
     core.feed(b"more output\r\n");
     let after = screen(&mut core);
     assert!(!after.contains("more output"), "viewport jumped: {after}");
-    core.scroll(hermes_desk_terminal::ScrollOp::Bottom);
+    core.scroll(ciel_terminal::ScrollOp::Bottom);
     assert!(screen(&mut core).contains("more output"));
 
     // Key encoding of a plain typed character (what the panel sends for Key::Text("a")).
-    let ki = hermes_desk_terminal::KeyInput {
-        key: hermes_desk_terminal::GhosttyKey::A,
-        action: hermes_desk_terminal::KeyAction::Press,
+    let ki = ciel_terminal::KeyInput {
+        key: ciel_terminal::GhosttyKey::A,
+        action: ciel_terminal::KeyAction::Press,
         shift: false,
         ctrl: false,
         alt: false,
@@ -65,9 +65,9 @@ fn scrollback_and_selection() {
         unshifted_codepoint: Some(u32::from('a')),
     };
     assert_eq!(core.encode_key(&ki), b"a");
-    let enter = hermes_desk_terminal::KeyInput {
-        key: hermes_desk_terminal::GhosttyKey::Enter,
-        action: hermes_desk_terminal::KeyAction::Press,
+    let enter = ciel_terminal::KeyInput {
+        key: ciel_terminal::GhosttyKey::Enter,
+        action: ciel_terminal::KeyAction::Press,
         shift: false,
         ctrl: false,
         alt: false,
@@ -76,9 +76,9 @@ fn scrollback_and_selection() {
         unshifted_codepoint: Some(u32::from('\r')),
     };
     assert_eq!(core.encode_key(&enter), b"\r");
-    let ctrl_c = hermes_desk_terminal::KeyInput {
-        key: hermes_desk_terminal::GhosttyKey::C,
-        action: hermes_desk_terminal::KeyAction::Press,
+    let ctrl_c = ciel_terminal::KeyInput {
+        key: ciel_terminal::GhosttyKey::C,
+        action: ciel_terminal::KeyAction::Press,
         shift: false,
         ctrl: true,
         alt: false,

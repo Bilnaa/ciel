@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cheap repository guardrails for hermes-desk: formatting first (instant), then clippy with
+# Cheap repository guardrails for ciel: formatting first (instant), then clippy with
 # warnings denied. Nothing here builds a bundle or touches the network beyond crates.io.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"

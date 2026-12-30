@@ -1,6 +1,6 @@
 //! Numbers lifted verbatim from OpenCode's own style module
 //! (`packages/desktop/crates/opencode-ui/src/style.rs`, rev `f8ee256`) so that the components
-//! Hermes Desk shares with OpenCode — a prompt bubble, the composer, the markdown body, inline
+//! Ciel shares with OpenCode — a prompt bubble, the composer, the markdown body, inline
 //! code — are drawn identically instead of merely resembling it. Do not tune these locally: if
 //! they need to change, copy the new upstream values.
 #![allow(dead_code)] // a token table: every value is listed whether or not a component reads it yet

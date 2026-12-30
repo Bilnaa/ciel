@@ -89,12 +89,12 @@ fn scrollback_max_bytes(scrollback_lines: usize, cols: u16, rows: u16) -> usize 
         .saturating_add(GHOSTTY_STD_PAGE_BYTES * 2)
 }
 
-// SAFETY: Hermes Desk addition. `VtCore` owns every libghostty handle it holds and nothing
+// SAFETY: Ciel addition. `VtCore` owns every libghostty handle it holds and nothing
 // else references them; the app keeps each instance behind a `Mutex`, so moving it to the PTY
 // reader thread and reading snapshots from the UI thread is sound.
 #[allow(unsafe_code)]
 unsafe impl Send for VtCore {}
-// SAFETY: Hermes Desk addition. See the `Send` impl above; shared access is only ever made
+// SAFETY: Ciel addition. See the `Send` impl above; shared access is only ever made
 // through the `Mutex`, which serialises every call into libghostty.
 #[allow(unsafe_code)]
 unsafe impl Sync for VtCore {}

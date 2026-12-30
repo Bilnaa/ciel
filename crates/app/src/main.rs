@@ -4,12 +4,10 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use hermes_desk_core::client::{run_mount_loop, HubClient};
-use hermes_desk_core::config::Config;
-use hermes_desk_core::executor::Executor;
-use hermes_desk_core::protocol::{
-    CallRequest, ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo,
-};
+use ciel_core::client::{run_mount_loop, HubClient};
+use ciel_core::config::Config;
+use ciel_core::executor::Executor;
+use ciel_core::protocol::{CallRequest, ChatEvent, ChatRequest, RegisterRequest, WorkspaceInfo};
 use rune::{
     col, el, icon, row, rule, text, text_input, App, AppSpec, Color, Cursor, Cx, Drag, Easing, El,
     Family, GridRow, Icon, Key, KeyEvent, LineCap, LoopSpec, Path, Phase, PointerPress, ScrollSpec,
@@ -60,7 +58,7 @@ const CHAT_DEFAULT_W: f32 = 600.0;
 const DOCK_MAX_W: f32 = 720.0;
 const TITLEBAR_H: f32 = 36.0;
 
-/// OpenCode `features/settings` pages exposed by Hermes Desk (real settings only).
+/// OpenCode `features/settings` pages exposed by Ciel (real settings only).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     Appearance,
@@ -378,7 +376,7 @@ enum UiEvent {
         output: String,
         exit_code: i32,
     },
-    TermChunk(Arc<hermes_desk_terminal::TerminalSnapshot>),
+    TermChunk(Arc<ciel_terminal::TerminalSnapshot>),
     /// The undo window of a settle or a snooze ran out.
     UndoExpired,
 }
@@ -389,14 +387,14 @@ struct TermSession {
     writer: Mutex<Box<dyn std::io::Write + Send>>,
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
-    vt: Arc<Mutex<hermes_desk_terminal::VtCore>>,
+    vt: Arc<Mutex<ciel_terminal::VtCore>>,
 }
 
 /// Key translation from Rune events to `KeyInput`, copied from OpenCode
 /// `features/terminal-surface/src/input.rs` (`map_key_event` / `char_to_ghostty_key`),
 /// with macOS semantics: ⌘ is the logo modifier, Ctrl stays Ctrl.
-fn term_key_input(ev: &KeyEvent) -> Option<hermes_desk_terminal::KeyInput> {
-    use hermes_desk_terminal::{GhosttyKey as G, KeyAction, KeyInput};
+fn term_key_input(ev: &KeyEvent) -> Option<ciel_terminal::KeyInput> {
+    use ciel_terminal::{GhosttyKey as G, KeyAction, KeyInput};
     let m = ev.mods;
     let ctrl = m.ctrl;
     let logo = m.cmd;
@@ -453,65 +451,65 @@ fn term_key_input(ev: &KeyEvent) -> Option<hermes_desk_terminal::KeyInput> {
     })
 }
 
-const TERM_F_KEYS: [hermes_desk_terminal::GhosttyKey; 12] = [
-    hermes_desk_terminal::GhosttyKey::F1,
-    hermes_desk_terminal::GhosttyKey::F2,
-    hermes_desk_terminal::GhosttyKey::F3,
-    hermes_desk_terminal::GhosttyKey::F4,
-    hermes_desk_terminal::GhosttyKey::F5,
-    hermes_desk_terminal::GhosttyKey::F6,
-    hermes_desk_terminal::GhosttyKey::F7,
-    hermes_desk_terminal::GhosttyKey::F8,
-    hermes_desk_terminal::GhosttyKey::F9,
-    hermes_desk_terminal::GhosttyKey::F10,
-    hermes_desk_terminal::GhosttyKey::F11,
-    hermes_desk_terminal::GhosttyKey::F12,
+const TERM_F_KEYS: [ciel_terminal::GhosttyKey; 12] = [
+    ciel_terminal::GhosttyKey::F1,
+    ciel_terminal::GhosttyKey::F2,
+    ciel_terminal::GhosttyKey::F3,
+    ciel_terminal::GhosttyKey::F4,
+    ciel_terminal::GhosttyKey::F5,
+    ciel_terminal::GhosttyKey::F6,
+    ciel_terminal::GhosttyKey::F7,
+    ciel_terminal::GhosttyKey::F8,
+    ciel_terminal::GhosttyKey::F9,
+    ciel_terminal::GhosttyKey::F10,
+    ciel_terminal::GhosttyKey::F11,
+    ciel_terminal::GhosttyKey::F12,
 ];
-const TERM_LETTERS: [hermes_desk_terminal::GhosttyKey; 26] = [
-    hermes_desk_terminal::GhosttyKey::A,
-    hermes_desk_terminal::GhosttyKey::B,
-    hermes_desk_terminal::GhosttyKey::C,
-    hermes_desk_terminal::GhosttyKey::D,
-    hermes_desk_terminal::GhosttyKey::E,
-    hermes_desk_terminal::GhosttyKey::F,
-    hermes_desk_terminal::GhosttyKey::G,
-    hermes_desk_terminal::GhosttyKey::H,
-    hermes_desk_terminal::GhosttyKey::I,
-    hermes_desk_terminal::GhosttyKey::J,
-    hermes_desk_terminal::GhosttyKey::K,
-    hermes_desk_terminal::GhosttyKey::L,
-    hermes_desk_terminal::GhosttyKey::M,
-    hermes_desk_terminal::GhosttyKey::N,
-    hermes_desk_terminal::GhosttyKey::O,
-    hermes_desk_terminal::GhosttyKey::P,
-    hermes_desk_terminal::GhosttyKey::Q,
-    hermes_desk_terminal::GhosttyKey::R,
-    hermes_desk_terminal::GhosttyKey::S,
-    hermes_desk_terminal::GhosttyKey::T,
-    hermes_desk_terminal::GhosttyKey::U,
-    hermes_desk_terminal::GhosttyKey::V,
-    hermes_desk_terminal::GhosttyKey::W,
-    hermes_desk_terminal::GhosttyKey::X,
-    hermes_desk_terminal::GhosttyKey::Y,
-    hermes_desk_terminal::GhosttyKey::Z,
+const TERM_LETTERS: [ciel_terminal::GhosttyKey; 26] = [
+    ciel_terminal::GhosttyKey::A,
+    ciel_terminal::GhosttyKey::B,
+    ciel_terminal::GhosttyKey::C,
+    ciel_terminal::GhosttyKey::D,
+    ciel_terminal::GhosttyKey::E,
+    ciel_terminal::GhosttyKey::F,
+    ciel_terminal::GhosttyKey::G,
+    ciel_terminal::GhosttyKey::H,
+    ciel_terminal::GhosttyKey::I,
+    ciel_terminal::GhosttyKey::J,
+    ciel_terminal::GhosttyKey::K,
+    ciel_terminal::GhosttyKey::L,
+    ciel_terminal::GhosttyKey::M,
+    ciel_terminal::GhosttyKey::N,
+    ciel_terminal::GhosttyKey::O,
+    ciel_terminal::GhosttyKey::P,
+    ciel_terminal::GhosttyKey::Q,
+    ciel_terminal::GhosttyKey::R,
+    ciel_terminal::GhosttyKey::S,
+    ciel_terminal::GhosttyKey::T,
+    ciel_terminal::GhosttyKey::U,
+    ciel_terminal::GhosttyKey::V,
+    ciel_terminal::GhosttyKey::W,
+    ciel_terminal::GhosttyKey::X,
+    ciel_terminal::GhosttyKey::Y,
+    ciel_terminal::GhosttyKey::Z,
 ];
-const TERM_DIGITS: [hermes_desk_terminal::GhosttyKey; 10] = [
-    hermes_desk_terminal::GhosttyKey::Digit0,
-    hermes_desk_terminal::GhosttyKey::Digit1,
-    hermes_desk_terminal::GhosttyKey::Digit2,
-    hermes_desk_terminal::GhosttyKey::Digit3,
-    hermes_desk_terminal::GhosttyKey::Digit4,
-    hermes_desk_terminal::GhosttyKey::Digit5,
-    hermes_desk_terminal::GhosttyKey::Digit6,
-    hermes_desk_terminal::GhosttyKey::Digit7,
-    hermes_desk_terminal::GhosttyKey::Digit8,
-    hermes_desk_terminal::GhosttyKey::Digit9,
+const TERM_DIGITS: [ciel_terminal::GhosttyKey; 10] = [
+    ciel_terminal::GhosttyKey::Digit0,
+    ciel_terminal::GhosttyKey::Digit1,
+    ciel_terminal::GhosttyKey::Digit2,
+    ciel_terminal::GhosttyKey::Digit3,
+    ciel_terminal::GhosttyKey::Digit4,
+    ciel_terminal::GhosttyKey::Digit5,
+    ciel_terminal::GhosttyKey::Digit6,
+    ciel_terminal::GhosttyKey::Digit7,
+    ciel_terminal::GhosttyKey::Digit8,
+    ciel_terminal::GhosttyKey::Digit9,
 ];
 const TERM_SHIFTED_DIGITS: &str = ")!@#$%^&*(";
 
 /// The US-layout key `ch` sits on and that key's unshifted codepoint.
-fn term_char_to_ghostty_key(ch: char) -> (hermes_desk_terminal::GhosttyKey, u32) {
-    use hermes_desk_terminal::GhosttyKey as G;
+fn term_char_to_ghostty_key(ch: char) -> (ciel_terminal::GhosttyKey, u32) {
+    use ciel_terminal::GhosttyKey as G;
     let lower = ch.to_ascii_lowercase();
     if lower.is_ascii_lowercase() {
         return (TERM_LETTERS[usize::from(lower as u8 - b'a')], lower as u32);
@@ -597,7 +595,7 @@ fn term_metrics() -> TermMetrics {
     }
 }
 
-fn term_color(c: hermes_desk_terminal::Rgb) -> Color {
+fn term_color(c: ciel_terminal::Rgb) -> Color {
     Color::srgb_u8(c.r, c.g, c.b)
 }
 
@@ -611,12 +609,8 @@ fn term_grid_safe_monospaced(ch: Option<char>) -> bool {
 /// One terminal row to one `Rune::GridRow`, ported from OpenCode
 /// `features/terminal-surface/src/grid/rows.rs` (`grid_row`); vector art (strikethrough, curly
 /// underlines) is left out, spans, fills, pinned cells and bold/italic/underline kept.
-fn term_grid_row(
-    row: &hermes_desk_terminal::TerminalRow,
-    m: &TermMetrics,
-    sel_color: Color,
-) -> GridRow {
-    use hermes_desk_terminal::{CellFlags, RenderedCell, UnderlineKind};
+fn term_grid_row(row: &ciel_terminal::TerminalRow, m: &TermMetrics, sel_color: Color) -> GridRow {
+    use ciel_terminal::{CellFlags, RenderedCell, UnderlineKind};
     let text_end = row
         .cells
         .iter()
@@ -729,8 +723,8 @@ fn term_grid_row(
     out
 }
 
-fn term_rgb(c: Color) -> hermes_desk_terminal::Rgb {
-    hermes_desk_terminal::Rgb::new(
+fn term_rgb(c: Color) -> ciel_terminal::Rgb {
+    ciel_terminal::Rgb::new(
         (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
         (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
         (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -808,15 +802,15 @@ fn term_view_wheel(s: &mut State, w: rune::WheelEvent, _tx: &mut Tx) -> bool {
     if tracking && !w.mods.shift {
         // Mouse reporting: the wheel goes to the program, like a hardware terminal.
         let btn = if lines > 0 {
-            hermes_desk_terminal::MouseBtn::WheelUp
+            ciel_terminal::MouseBtn::WheelUp
         } else {
-            hermes_desk_terminal::MouseBtn::WheelDown
+            ciel_terminal::MouseBtn::WheelDown
         };
         for _ in 0..lines.unsigned_abs().min(10) {
-            let bytes = core.encode_mouse(hermes_desk_terminal::MouseInput {
+            let bytes = core.encode_mouse(ciel_terminal::MouseInput {
                 x_px: w.x.clamp(0.0, f32::from(cols) * m.cell_w),
                 y_px: w.y.clamp(0.0, f32::from(rows) * m.cell_h),
-                kind: hermes_desk_terminal::MouseKind::Press,
+                kind: ciel_terminal::MouseKind::Press,
                 button: btn,
                 shift: w.mods.shift,
                 ctrl: w.mods.ctrl,
@@ -833,25 +827,25 @@ fn term_view_wheel(s: &mut State, w: rune::WheelEvent, _tx: &mut Tx) -> bool {
     } else if alt {
         // Alternate screen has no scrollback: arrows, as xterm's alternate scroll (`?1007`).
         let key = if lines > 0 {
-            hermes_desk_terminal::GhosttyKey::ArrowUp
+            ciel_terminal::GhosttyKey::ArrowUp
         } else {
-            hermes_desk_terminal::GhosttyKey::ArrowDown
+            ciel_terminal::GhosttyKey::ArrowDown
         };
         let mut bytes = Vec::new();
         for _ in 0..lines.unsigned_abs().min(50) {
-            bytes.extend(core.encode_key(&hermes_desk_terminal::KeyInput::press(key)));
+            bytes.extend(core.encode_key(&ciel_terminal::KeyInput::press(key)));
         }
         drop(core);
         s.send_term_bytes(&bytes);
         return true;
     } else {
-        core.scroll(hermes_desk_terminal::ScrollOp::Delta(-lines));
+        core.scroll(ciel_terminal::ScrollOp::Delta(-lines));
     }
     s.term_screen = Some(core.snapshot());
     true
 }
 
-fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Color) -> El {
+fn term_screen_el(snap: &ciel_terminal::TerminalSnapshot, sel_color: Color) -> El {
     let m = term_metrics();
     let mut last = 0usize;
     for (i, row) in snap.screen_rows.iter().enumerate() {
@@ -880,7 +874,7 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
                 return;
             };
             let (cols, rows) = dims;
-            let point = |x: f32, y: f32| hermes_desk_terminal::GridPoint::Viewport {
+            let point = |x: f32, y: f32| ciel_terminal::GridPoint::Viewport {
                 col: ((x / cell_w).floor().max(0.0) as u16).min(cols.saturating_sub(1)),
                 row: ((y / cell_h).floor().max(0.0) as u16).min(rows.saturating_sub(1)),
             };
@@ -890,9 +884,9 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
                     let p = point(d.x, d.y);
                     s.term_sel_anchor = Some(p);
                     match d.clicks {
-                        2 => core.select(hermes_desk_terminal::SelectionOp::Word(p)),
-                        3 => core.select(hermes_desk_terminal::SelectionOp::Line(p)),
-                        _ => core.select(hermes_desk_terminal::SelectionOp::Range {
+                        2 => core.select(ciel_terminal::SelectionOp::Word(p)),
+                        3 => core.select(ciel_terminal::SelectionOp::Line(p)),
+                        _ => core.select(ciel_terminal::SelectionOp::Range {
                             start: p,
                             end: p,
                             rectangular: false,
@@ -903,14 +897,14 @@ fn term_screen_el(snap: &hermes_desk_terminal::TerminalSnapshot, sel_color: Colo
                     let p = point(d.x, d.y);
                     if d.clicks == 1 {
                         if let Some(anchor) = s.term_sel_anchor {
-                            core.select(hermes_desk_terminal::SelectionOp::Range {
+                            core.select(ciel_terminal::SelectionOp::Range {
                                 start: anchor,
                                 end: p,
                                 rectangular: false,
                             });
                         }
                     } else {
-                        core.select(hermes_desk_terminal::SelectionOp::Extend(p));
+                        core.select(ciel_terminal::SelectionOp::Extend(p));
                     }
                 }
                 Phase::Up => {
@@ -986,14 +980,14 @@ fn spawn_term_session(
     // app's `bg_base` and `text_base`, not the warm `#191515` fallback.
     let k = rune_theme_opencode::kit(dark);
     let mut theme = if dark {
-        hermes_desk_terminal::TerminalTheme::opencode_dark()
+        ciel_terminal::TerminalTheme::opencode_dark()
     } else {
-        hermes_desk_terminal::TerminalTheme::opencode_light()
+        ciel_terminal::TerminalTheme::opencode_light()
     };
     theme.bg = term_rgb(k.c.bg_base);
     theme.fg = term_rgb(k.c.text_base);
     theme.cursor = theme.fg;
-    let vt = Arc::new(Mutex::new(hermes_desk_terminal::VtCore::new(
+    let vt = Arc::new(Mutex::new(ciel_terminal::VtCore::new(
         cols, rows, 10_000, theme,
     )?));
     let vt_thread = vt.clone();
@@ -1083,8 +1077,8 @@ struct State {
     panel_body: String,
     panel_files: Vec<String>,
     term_output: String,
-    term_screen: Option<Arc<hermes_desk_terminal::TerminalSnapshot>>,
-    term_sel_anchor: Option<hermes_desk_terminal::GridPoint>,
+    term_screen: Option<Arc<ciel_terminal::TerminalSnapshot>>,
+    term_sel_anchor: Option<ciel_terminal::GridPoint>,
     term_scroll_accum: f32,
     term_size: (u16, u16),
     term_pending_paste: Option<String>,
@@ -1124,7 +1118,7 @@ fn state_path() -> PathBuf {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
             PathBuf::from(home).join(".local/state")
         });
-    base.join("hermes-desk").join("state.json")
+    base.join("ciel").join("state.json")
 }
 
 fn new_session_record(workspace_id: Option<String>) -> SessionRecord {
@@ -2156,7 +2150,7 @@ impl State {
 
     /// Create a workspace from any folder path on this machine: the path is resolved (`~`
     /// expanded, symlinks canonicalised), checked to be a directory, then registered with the
-    /// hub and served by a mount loop exactly like `hermes-desk connect <dir>`.
+    /// hub and served by a mount loop exactly like `ciel connect <dir>`.
     fn create_workspace_from_path(&mut self) {
         let raw = self.new_ws_input.text.trim().to_string();
         if raw.is_empty() {
@@ -3258,13 +3252,13 @@ fn settings_input(
 }
 
 /// Deterministic project icon discovery:
-/// 1) Explicit root overrides (.hermes-desk.png, icon.png, logo.png)
+/// 1) Explicit root overrides (.ciel.png, icon.png, logo.png)
 /// 2) Standard web/mobile/desktop icon paths at root
 /// 3) Multi-repo folder (e.g. ~/dev/Mejiro): 1-level scan with priority order
 ///    (mobile, app, web, landing, frontend, client, desktop, then alphabetical).
 fn find_icon_in_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     const CANDIDATES: &[&str] = &[
-        ".hermes-desk.png",
+        ".ciel.png",
         "icon.png",
         "logo.png",
         "favicon.png",
@@ -5799,7 +5793,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     setting_row(
                         "row-hub-url",
                         "Hub URL",
-                        "Endpoint of your remote Hermes Desk hub",
+                        "Endpoint of your remote Ciel hub",
                         fg,
                         muted,
                         settings_input(
@@ -5896,7 +5890,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     setting_row(
                         "row-theme",
                         "Theme",
-                        "Choose how Hermes Desk matches your desktop",
+                        "Choose how Ciel matches your desktop",
                         fg,
                         muted,
                         theme_control,
@@ -7426,7 +7420,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn main() {
-    let mut spec = AppSpec::new("Hermes Desk", (1220.0, 760.0), State::new, view);
+    let mut spec = AppSpec::new("Ciel", (1220.0, 760.0), State::new, view);
     spec.scenes = &[
         ("default", |_| {}),
         ("chat", |s: &mut State| {
@@ -7509,11 +7503,11 @@ fn main() {
         ("term", |s: &mut State| {
             s.dark_override = Some(true);
             s.side_panel = Some(SidePanel::Terminal);
-            let mut core = hermes_desk_terminal::VtCore::new(
+            let mut core = ciel_terminal::VtCore::new(
                 TERM_COLS,
                 TERM_ROWS,
                 10_000,
-                hermes_desk_terminal::TerminalTheme::opencode_dark(),
+                ciel_terminal::TerminalTheme::opencode_dark(),
             )
             .expect("vt core");
             core.feed(
@@ -7610,11 +7604,11 @@ fn main() {
                     last_seen: 0.0,
                 },
                 WorkspaceInfo {
-                    id: "mac-hermes-desk".to_string(),
-                    name: "hermes-desk".to_string(),
+                    id: "mac-ciel".to_string(),
+                    name: "ciel".to_string(),
                     host: "MacBook Pro".to_string(),
                     os: "macos".to_string(),
-                    root: "/Users/you/dev/hermes-desk".to_string(),
+                    root: "/Users/you/dev/ciel".to_string(),
                     folders: Vec::new(),
                     read_only: false,
                     no_exec: false,
@@ -7711,9 +7705,9 @@ mod term_tests {
     #[test]
     fn activity_label_matches_opencode_wording() {
         let steps = vec![
-            step("mcp__hermes_desk__remote_exec"),
+            step("mcp__ciel__remote_exec"),
             step("terminal"),
-            step("mcp__hermes_desk__remote_read"),
+            step("mcp__ciel__remote_read"),
         ];
         assert_eq!(
             activity_clauses(&steps),

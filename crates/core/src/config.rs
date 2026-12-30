@@ -42,7 +42,7 @@ impl Config {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("hermes-desk").join("config.toml")
+        base.join("ciel").join("config.toml")
     }
 
     pub fn load() -> Result<Self> {
@@ -55,12 +55,12 @@ impl Config {
             Self::default()
         };
 
-        if let Ok(v) = std::env::var("HERMES_DESK_URL") {
+        if let Ok(v) = std::env::var("CIEL_URL") {
             if !v.is_empty() {
                 cfg.server_url = v;
             }
         }
-        if let Ok(v) = std::env::var("HERMES_DESK_TOKEN") {
+        if let Ok(v) = std::env::var("CIEL_TOKEN") {
             if !v.is_empty() {
                 cfg.token = v;
             }

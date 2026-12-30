@@ -4,7 +4,7 @@ about: Propose a change in behaviour
 labels: enhancement
 ---
 
-**Use case** — what are you trying to do in Hermes Desk that is awkward or impossible today?
+**Use case** — what are you trying to do in Ciel that is awkward or impossible today?
 
 **Proposal** — the behaviour you would like, in one paragraph.
 

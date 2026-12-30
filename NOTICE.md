@@ -1,6 +1,6 @@
 # Third-party notices
 
-Hermes Desk is released under the MIT License (see [`LICENSE`](LICENSE)). It borrows code,
+Ciel is released under the MIT License (see [`LICENSE`](LICENSE)). It borrows code,
 components and visual values from the following projects, under their own licences.
 
 ## OpenCode
@@ -73,7 +73,7 @@ SOFTWARE.
 
 ## Ghostty
 
-`hermes-desk-terminal` builds against `libghostty-vt` (v1.4.0, commit `83fb95624b`), fetched by
+`ciel-terminal` builds against `libghostty-vt` (v1.4.0, commit `83fb95624b`), fetched by
 `crates/terminal/build.rs`.
 
 Source: <https://github.com/ghostty-org/ghostty>
@@ -104,7 +104,7 @@ SOFTWARE.
 
 ## Hermes Agent
 
-Hermes Desk is a client for [Hermes Agent](https://hermes-agent.nousresearch.com/); it does not
+Ciel is a client for [Hermes Agent](https://hermes-agent.nousresearch.com/); it does not
 vendor its code.
 
 ## Rust crates

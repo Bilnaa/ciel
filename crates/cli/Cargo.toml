@@ -1,15 +1,15 @@
 [package]
-name = "hermes-desk-cli"
+name = "ciel-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "hermes-desk"
+name = "ciel"
 path = "src/main.rs"
 
 [dependencies]
-hermes-desk-core = { path = "../core" }
+ciel-core = { path = "../core" }
 anyhow.workspace = true
 clap.workspace = true
 futures-util.workspace = true

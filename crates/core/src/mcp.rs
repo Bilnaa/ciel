@@ -8,7 +8,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "remote_workspaces",
-            "description": "List remote workspaces currently mounted via hermes-desk.",
+            "description": "List remote workspaces currently mounted via ciel.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
@@ -139,7 +139,7 @@ pub async fn run_stdio(client: HubClient) -> Result<()> {
             "initialize" => Some(json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hermes-desk", "version": env!("CARGO_PKG_VERSION")}
+                "serverInfo": {"name": "ciel", "version": env!("CARGO_PKG_VERSION")}
             })),
             "notifications/initialized" => None,
             "tools/list" => Some(json!({"tools": tool_definitions()})),

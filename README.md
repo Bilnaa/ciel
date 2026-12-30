@@ -1,8 +1,8 @@
-# hermes-desk
+# Ciel
 
-[![check](https://github.com/Bilnaa/hermes-desk/actions/workflows/check.yml/badge.svg)](https://github.com/Bilnaa/hermes-desk/actions/workflows/check.yml)
+[![check](https://github.com/Bilnaa/ciel/actions/workflows/check.yml/badge.svg)](https://github.com/Bilnaa/ciel/actions/workflows/check.yml)
 
-<p align="center"><img src="assets/icon.png" width="128" alt="hermes-desk icon"></p>
+<p align="center"><img src="assets/icon.png" width="128" alt="Ciel icon"></p>
 
 Use a central [Hermes Agent](https://hermes-agent.nousresearch.com/) instance as if it were installed on another machine: a remote workspace mounted on the Hermes side, and a desktop application (Rune) that talks to the same instance it would locally.
 
@@ -10,28 +10,28 @@ The repository is a Rust workspace of four crates:
 
 | Crate | Role |
 | --- | --- |
-| `crates/core` (`hermes-desk-core`) | Shared protocol, confined local executor, HTTP/SSE hub (Axum), HTTP/SSE client, stdio MCP server. |
-| `crates/cli` (`hermes-desk`) | A single binary: `serve`, `mcp`, `connect`, `workspaces`, `config`. |
-| `crates/app` (`hermes-desk-app`) | Desktop application: interface, streaming chat, attachments, interactive terminal. Built on Rune and on OpenCode's components (`rune_kit`, `rune_theme_opencode`). |
-| `crates/terminal` (`hermes-desk-terminal`) | VT terminal core (`libghostty-vt` v1.4.0, commit `83fb95624b`) and screen rendering, taken from OpenCode's terminal package. |
+| `crates/core` (`ciel-core`) | Shared protocol, confined local executor, HTTP/SSE hub (Axum), HTTP/SSE client, stdio MCP server. |
+| `crates/cli` (`ciel`) | A single binary: `serve`, `mcp`, `connect`, `workspaces`, `config`. |
+| `crates/app` (`ciel-app`) | Desktop application: interface, streaming chat, attachments, interactive terminal. Built on Rune and on OpenCode's components (`rune_kit`, `rune_theme_opencode`). |
+| `crates/terminal` (`ciel-terminal`) | VT terminal core (`libghostty-vt` v1.4.0, commit `83fb95624b`) and screen rendering, taken from OpenCode's terminal package. |
 
 ## How it fits together
 
 ```
 machine Hermes (WSL, server…)                Mac / PC
 ┌──────────────────────────────────┐        ┌──────────────────────────┐
-│ hermes-desk serve  (hub 7790)    │ ◄────► │ hermes-desk-app          │
+│ ciel serve  (hub 7790)    │ ◄────► │ ciel-app          │
 │   ├─ /chat  → Hermes API server  │  HTTP  │   chat, terminal, image  │
 │   ├─ /media, /sessions, …        │  + SSE │   config ~/.config/      │
 │   └─ /agent/* → MCP mounts       │        └──────────────────────────┘
-│ hermes-desk mcp (stdio)          │
-│   └─ Hermes : mcp_servers.hermes_desk
+│ ciel mcp (stdio)          │
+│   └─ Hermes : mcp_servers.ciel
 └──────────────────────────────────┘
 ```
 
 - **The hub** (`serve`) runs next to Hermes. It relays the application's messages to Hermes' API server, serves the `MEDIA:` attachments the agent emits, and provides session titles and the session list.
 - **The MCP server** (`mcp`) exposes to Hermes the folders mounted by client machines (`connect`), so the agent can read, write, edit and run on them.
-- **The application** (`hermes-desk-app`) is the client: one tab per session, history, the tool-call trail, images (click to enlarge) and a terminal.
+- **The application** (`ciel-app`) is the client: one tab per session, history, the tool-call trail, images (click to enlarge) and a terminal.
 
 ### Hub routes
 
@@ -56,45 +56,45 @@ Every route requires `Authorization: Bearer <token>` except `/health`.
 ## Requirements
 
 - Recent stable Rust (edition 2021 for `core`, `cli`, `app`; **edition 2024** for `terminal`).
-- For `hermes-desk-terminal`: `zig` 0.17 or a warm cache; `build.rs` downloads and builds `libghostty-vt` once, or uses `GHOSTTY_VT_LIB=/path/libghostty-vt.a`.
+- For `ciel-terminal`: `zig` 0.17 or a warm cache; `build.rs` downloads and builds `libghostty-vt` once, or uses `GHOSTTY_VT_LIB=/path/libghostty-vt.a`.
 - For the application: macOS (the client targets macOS; Windows and Linux are untested).
 
 ## Downloads
 
-Prebuilt files are attached to each [release](https://github.com/Bilnaa/hermes-desk/releases). They are built on GitHub-hosted runners by [`.github/workflows/release.yml`](.github/workflows/release.yml) (ubuntu-24.04, macos-15) on every `v*` tag: each artifact carries a build provenance attestation from `actions/attest`, and the release is published as an immutable release, so GitHub also signs a release attestation and the tag and assets can no longer be changed.
+Prebuilt files are attached to each [release](https://github.com/Bilnaa/ciel/releases). They are built on GitHub-hosted runners by [`.github/workflows/release.yml`](.github/workflows/release.yml) (ubuntu-24.04, macos-15) on every `v*` tag: each artifact carries a build provenance attestation from `actions/attest`, and the release is published as an immutable release, so GitHub also signs a release attestation and the tag and assets can no longer be changed.
 
-- `Hermes-Desk-<version>-macos-arm64.zip` — the application bundle (`Hermes Desk.app`). Signed ad hoc, not notarised: on another Mac, right-click it and choose **Open** on first launch, or run `xattr -dr com.apple.quarantine "Hermes Desk.app"`.
-- `hermes-desk-<version>-macos-arm64` and `hermes-desk-<version>-linux-x86_64` — the CLI (`serve`, `mcp`, `connect`, `config`).
+- `Ciel-<version>-macos-arm64.zip` — the application bundle (`Ciel.app`). Signed ad hoc, not notarised: on another Mac, right-click it and choose **Open** on first launch, or run `xattr -dr com.apple.quarantine "Ciel.app"`.
+- `ciel-<version>-macos-arm64` and `ciel-<version>-linux-x86_64` — the CLI (`serve`, `mcp`, `connect`, `config`).
 - `SHA256SUMS` — checksums of the three files above, for convenience.
 
 Verify a download with the GitHub CLI:
 
 ```sh
-gh release verify v1.0.0 --repo Bilnaa/hermes-desk                      # the release and its assets
-gh release verify-asset v1.0.0 ./Hermes-Desk-1.0.0-macos-arm64.zip --repo Bilnaa/hermes-desk
-gh attestation verify ./Hermes-Desk-1.0.0-macos-arm64.zip --repo Bilnaa/hermes-desk  # built by this repo's workflow
+gh release verify v2.0.0 --repo Bilnaa/ciel                      # the release and its assets
+gh release verify-asset v2.0.0 ./Ciel-2.0.0-macos-arm64.zip --repo Bilnaa/ciel
+gh attestation verify ./Ciel-2.0.0-macos-arm64.zip --repo Bilnaa/ciel  # built by this repo's workflow
 ```
 
 ## Building
 
 ```sh
 cargo build --release                 # all four crates
-cargo build --release -p hermes-desk-cli
-cargo build --release -p hermes-desk-app
+cargo build --release -p ciel-cli
+cargo build --release -p ciel-app
 cargo test --workspace
 
-scripts/build_macos_app.sh            # macOS: assemble build/macos/Hermes Desk.app (version from Cargo.toml)
+scripts/build_macos_app.sh            # macOS: assemble build/macos/Ciel.app (version from Cargo.toml)
 scripts/build_macos_app.sh --install  # ... and copy it to /Applications, then open it
 ```
 
 ## Configuration
 
-File: `~/.config/hermes-desk/config.toml` (or `$XDG_CONFIG_HOME/hermes-desk/config.toml`).
+File: `~/.config/ciel/config.toml` (or `$XDG_CONFIG_HOME/ciel/config.toml`).
 
 | Key | Environment variable | Default | Role |
 | --- | --- | --- | --- |
-| `server_url` | `HERMES_DESK_URL` | `http://127.0.0.1:7790` | Hub address. |
-| `token` | `HERMES_DESK_TOKEN` | — | Shared token between the hub and clients. |
+| `server_url` | `CIEL_URL` | `http://127.0.0.1:7790` | Hub address. |
+| `token` | `CIEL_TOKEN` | — | Shared token between the hub and clients. |
 | `hermes_url` | `HERMES_API_URL` | `http://127.0.0.1:8642/v1/chat/completions` | Hermes API server. |
 | `hermes_key` | `HERMES_API_KEY` then `API_SERVER_KEY` | — | API server key. |
 | `hermes_db` | `HERMES_STATE_DB` | — | The Hermes profile's `state.db`, for titles and the session list. |
@@ -106,37 +106,37 @@ Environment variables override the file.
 1. The hub, next to Hermes:
 
    ```sh
-   HERMES_API_KEY=... HERMES_DESK_TOKEN=... HERMES_STATE_DB=~/.hermes/profiles/<profile>/state.db \
-     hermes-desk serve --host 127.0.0.1 --port 7790
+   HERMES_API_KEY=... CIEL_TOKEN=... HERMES_STATE_DB=~/.hermes/profiles/<profile>/state.db \
+     ciel serve --host 127.0.0.1 --port 7790
    ```
 
 2. The MCP server in Hermes' configuration:
 
    ```yaml
    mcp_servers:
-     hermes_desk:
-       command: hermes-desk
+     ciel:
+       command: ciel
        args: ["mcp"]
        env:
-         HERMES_DESK_URL: "http://127.0.0.1:7790"
-         HERMES_DESK_TOKEN: "..."
+         CIEL_URL: "http://127.0.0.1:7790"
+         CIEL_TOKEN: "..."
    ```
 
 3. On the client machine, mount a folder and talk:
 
    ```sh
-   hermes-desk config --set-server http://<host>:7790 --set-token <token>
-   hermes-desk connect .
+   ciel config --set-server http://<host>:7790 --set-token <token>
+   ciel connect .
    ```
 
    Or open the application, enter the hub address and token in **Settings**, and start chatting.
 
 ## Workspaces
 
-A workspace is a folder on a client machine, announced to the hub by `hermes-desk connect <folder>`. Its id (`host-dir`) stays internal; the application shows its label.
+A workspace is a folder on a client machine, announced to the hub by `ciel connect <folder>`. Its id (`host-dir`) stays internal; the application shows its label.
 
 - **Rename.** Right-click a workspace, *Rename…*: the label is stored on the hub (`workspace-names.json`) and survives reconnections and restarts.
-- **Linked folders.** Right-click a workspace, *Linked folders…*: besides its root, a workspace can declare extra folders the agent may read, write and run in (by absolute path). They are set from the application, kept on the hub (`workspace-folders.json`), and the mount's executor picks them up on its next heartbeat. `hermes-desk connect --folder <path>` declares one at start.
+- **Linked folders.** Right-click a workspace, *Linked folders…*: besides its root, a workspace can declare extra folders the agent may read, write and run in (by absolute path). They are set from the application, kept on the hub (`workspace-folders.json`), and the mount's executor picks them up on its next heartbeat. `ciel connect --folder <path>` declares one at start.
 - **Repositories.** The same dialog lists the repositories the mount finds under the workspace root (one level, folders with a `.git`) — the agent already reaches them through the root, the list is there to see them.
 
 ## Attachments
@@ -145,7 +145,7 @@ The agent announces an image at the end of a reply with a `MEDIA:<absolute path>
 
 ## Terminal
 
-`hermes-desk-terminal` embeds `libghostty-vt` and its rendering. It powers the application's interactive terminal: a real shell, typed directly into the grid, with no separate input box.
+`ciel-terminal` embeds `libghostty-vt` and its rendering. It powers the application's interactive terminal: a real shell, typed directly into the grid, with no separate input box.
 
 ## Application icon
 

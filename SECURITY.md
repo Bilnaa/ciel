@@ -2,14 +2,14 @@
 
 ## Scope
 
-Hermes Desk moves conversations, files and terminal input between a machine running Hermes and
+Ciel moves conversations, files and terminal input between a machine running Hermes and
 a client machine:
 
-- the hub (`hermes-desk serve`) listens on a loopback address by default and requires a bearer
+- the hub (`ciel serve`) listens on a loopback address by default and requires a bearer
   token on every route except `/health`;
-- the client mounts a folder on the remote machine through `hermes-desk connect` — the executor
+- the client mounts a folder on the remote machine through `ciel connect` — the executor
   only reads, writes and runs inside that mounted root;
-- the MCP server (`hermes-desk mcp`) exposes those mounts to the Hermes agent.
+- the MCP server (`ciel mcp`) exposes those mounts to the Hermes agent.
 
 Reports of particular interest: an executor escape from its mounted root, a hub route that
 answers without a token, a token or secret written to disk or to a log, a path traversal in

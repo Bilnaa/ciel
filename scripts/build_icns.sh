@@ -2,7 +2,7 @@
 # Builds AppIcon.icns from scripts/gen_macos_icon.swift (CoreGraphics vector mark).
 # Runs on macOS (needs swift, sips, iconutil).
 #   scripts/build_icns.sh            build only, into build/icon/AppIcon.icns
-#   scripts/build_icns.sh --install  also copy it into the app bundle ($APP, default /Applications/Hermes Desk.app)
+#   scripts/build_icns.sh --install  also copy it into the app bundle ($APP, default /Applications/Ciel.app)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="build/icon"
@@ -17,7 +17,7 @@ done
 iconutil -c icns "$OUT/AppIcon.iconset" -o "$OUT/AppIcon.icns"
 echo "Wrote $OUT/AppIcon.icns"
 if [ "${1:-}" = "--install" ]; then
-  APP="${APP:-/Applications/Hermes Desk.app}"
+  APP="${APP:-/Applications/Ciel.app}"
   res="$APP/Contents/Resources"
   mkdir -p "$res"
   install -m 644 "$OUT/AppIcon.icns" "$res/AppIcon.icns"

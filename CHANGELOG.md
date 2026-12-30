@@ -2,9 +2,18 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semantic versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-30
+
+The project is renamed **Ciel**; it was called Hermes Desk. The 1.0.0 release was withdrawn.
+
+### Changed
+
+- Every name follows: crates `ciel-core`, `ciel-cli`, `ciel-app`, `ciel-terminal`; binaries `ciel` and `ciel-app`; the application bundle `Ciel.app` (identifier `com.nabil.ciel.app`); the configuration directory `~/.config/ciel`; environment variables `CIEL_URL` and `CIEL_TOKEN`; release asset names `Ciel-<version>-macos-arm64.zip`, `ciel-<version>-macos-arm64`, `ciel-<version>-linux-x86_64`.
+- No transition: the old `~/.config/hermes-desk` directory, the old environment variables and the old MCP server name are no longer read.
+
 ## [1.0.0] - 2026-12-30
 
-First public release.
+First public release, published as Hermes Desk and since withdrawn.
 
 ### Added
 
@@ -16,4 +25,4 @@ First public release.
 - SSE stream resume on the client, heartbeat-driven mount liveness.
 - Guardrails: `scripts/guardrails.sh` (rustfmt, clippy `-D warnings`), unit and end-to-end tests, GitHub Actions workflow.
 
-[1.0.0]: https://github.com/Bilnaa/hermes-desk/releases/tag/v1.0.0
+[2.0.0]: https://github.com/Bilnaa/ciel/releases/tag/v2.0.0

@@ -1,4 +1,4 @@
-use hermes_desk_core::{
+use ciel_core::{
     client::{run_mount_loop, HubClient},
     executor::Executor,
     hub::{router, HubConfig, HubState},
@@ -25,7 +25,7 @@ async fn test_hub_mount_call_and_sse_chat() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let dir = std::env::temp_dir().join(format!("hermes-desk-e2e-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("ciel-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let executor = Executor::new(dir.clone(), false, false).unwrap();
 
@@ -218,7 +218,7 @@ async fn test_mount_loop_re_registers_after_hub_restart() {
             .unwrap();
     });
 
-    let dir = std::env::temp_dir().join(format!("hermes-desk-rereg-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("ciel-rereg-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let executor = Executor::new(dir.clone(), false, false).unwrap();
     let client = HubClient::new(format!("http://{addr}"), "test-secret");

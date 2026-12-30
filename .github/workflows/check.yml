@@ -60,7 +60,7 @@ jobs:
           path: ~/.cache/seer/ghostty-vt
           key: ghostty-vt-83fb95624b-${{ runner.os }}-${{ runner.arch }}
       - name: Build the application
-        run: cargo build --release --locked -p hermes-desk-app
+        run: cargo build --release --locked -p ciel-app
       - name: Run tests
         run: cargo test --workspace --locked
 

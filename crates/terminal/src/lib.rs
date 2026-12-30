@@ -1,12 +1,12 @@
 //! Native Ghostty terminal core (`libghostty-vt` `v1.4.0`), aspirated from OpenCode (Rune)
-//! `packages/desktop/crates/terminal` to render the Hermes Desk terminal panel.
+//! `packages/desktop/crates/terminal` to render the Ciel terminal panel.
 //!
 //! Unsafe FFI is confined to `ffi_fns` and `ghostty`.
 
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 // The terminal crate is aspirated from OpenCode (Rune): it keeps the whole API surface of their
-// crate, including parts Hermes Desk does not call yet.
+// crate, including parts Ciel does not call yet.
 #![allow(dead_code)]
 
 mod compress;

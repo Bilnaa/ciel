@@ -1,5 +1,5 @@
 [package]
-name = "hermes-desk-terminal"
+name = "ciel-terminal"
 version.workspace = true
 edition = "2024"
 license.workspace = true
