@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "ciel-app"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "ciel-core",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "ciel-cli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "ciel-core",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "ciel-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "ciel-terminal"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "memchr",
  "sha2",

@@ -71,9 +71,9 @@ Prebuilt files are attached to each [release](https://github.com/Bilnaa/ciel/rel
 Verify a download with the GitHub CLI:
 
 ```sh
-gh release verify v2.0.0 --repo Bilnaa/ciel                      # the release and its assets
-gh release verify-asset v2.0.0 ./Ciel-2.0.0-macos-arm64.zip --repo Bilnaa/ciel
-gh attestation verify ./Ciel-2.0.0-macos-arm64.zip --repo Bilnaa/ciel  # built by this repo's workflow
+gh release verify v2.1.0 --repo Bilnaa/ciel                      # the release and its assets
+gh release verify-asset v2.1.0 ./Ciel-2.1.0-macos-arm64.zip --repo Bilnaa/ciel
+gh attestation verify ./Ciel-2.1.0-macos-arm64.zip --repo Bilnaa/ciel  # built by this repo's workflow
 ```
 
 ## Building

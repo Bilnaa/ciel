@@ -4,6 +4,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-30
+
 ### Added
 
 - Guided first-run setup. On the Hermes machine, `ciel init` finds the Hermes profile, fills the configuration from it (API server key, `state.db`), mints the hub token and a pairing code, offers to install the hub as a per-user service (systemd `--user` or LaunchAgent) and to register the MCP server through `hermes mcp add` instead of a hand-written block. It ends with the hub address and the pairing code to type on the client.
@@ -41,4 +43,5 @@ First public release, published as Hermes Desk and since withdrawn.
 - SSE stream resume on the client, heartbeat-driven mount liveness.
 - Guardrails: `scripts/guardrails.sh` (rustfmt, clippy `-D warnings`), unit and end-to-end tests, GitHub Actions workflow.
 
+[2.1.0]: https://github.com/Bilnaa/ciel/releases/tag/v2.1.0
 [2.0.0]: https://github.com/Bilnaa/ciel/releases/tag/v2.0.0
