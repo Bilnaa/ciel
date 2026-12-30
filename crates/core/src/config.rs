@@ -92,6 +92,12 @@ impl Config {
         }
         let raw = toml::to_string_pretty(self)?;
         std::fs::write(&path, raw)?;
+        // The file carries the hub token: owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(path)
     }
 }
