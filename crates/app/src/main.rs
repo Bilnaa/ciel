@@ -322,6 +322,9 @@ struct PersistedState {
     chat_w: f32,
     #[serde(default = "default_auto_settle_days")]
     auto_settle_days: u32,
+    /// The setup assistant was completed or skipped once: do not show it again on launch.
+    #[serde(default)]
+    setup_done: bool,
 }
 
 /// A repository or folder the mount found under a workspace root.
@@ -1028,6 +1031,14 @@ fn spawn_term_session(
     })
 }
 
+/// Which onboarding field an edit event belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObField {
+    Url,
+    Code,
+    Folder,
+}
+
 /// First-run onboarding: the two screens a fresh install shows instead of the chat.
 struct Onboarding {
     /// 1 = hub address + pairing code, 2 = folder to share with Hermes.
@@ -1047,8 +1058,11 @@ impl Onboarding {
             cfg.server_url.trim().to_string()
         };
         let home = std::env::var("HOME").unwrap_or_default();
+        // A token already in config (same machine as the hub, written by `ciel init`) means
+        // step 1 is done: go straight to the folder to share.
+        let step = if cfg.token.trim().is_empty() { 1 } else { 2 };
         Self {
-            step: 1,
+            step,
             url: TextEdit::new(&url),
             code: TextEdit::new(""),
             folder: TextEdit::new(&home),
@@ -1119,6 +1133,8 @@ fn describe_pair_error(code: &str) -> String {
 
 struct State {
     onboarding: Option<Onboarding>,
+    /// Persisted: whether the setup assistant has been finished or skipped once.
+    setup_done: bool,
     tab: Tab,
     settings_page: SettingsPage,
     dark_override: Option<bool>,
@@ -1253,9 +1269,10 @@ impl State {
         }
         let active_session = saved.active_session.min(sessions.len().saturating_sub(1));
         let active_workspace = sessions[active_session].workspace_id.clone();
-        // A fresh install has no token: show the setup assistant instead of an empty shell.
+        // A fresh install has no token, and an install where `ciel init` already wrote one
+        // still has no folder shared: show the setup assistant until it has been done once.
         let force_onboarding = std::env::args().any(|a| a == "--onboarding");
-        let onboarding = if force_onboarding || cfg.token.trim().is_empty() {
+        let onboarding = if force_onboarding || cfg.token.trim().is_empty() || !saved.setup_done {
             Some(Onboarding::new(&cfg))
         } else {
             None
@@ -1272,6 +1289,7 @@ impl State {
             tab: Tab::Chat,
             settings_page: SettingsPage::Appearance,
             dark_override: saved.dark_override,
+            setup_done: saved.setup_done,
             sidebar_open: true,
             picker_open: false,
             picker_query: TextEdit::new(""),
@@ -1401,6 +1419,7 @@ impl State {
             dark_override: self.dark_override,
             chat_w: self.chat_w,
             auto_settle_days: self.auto_settle_days,
+            setup_done: self.setup_done,
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(path, json);
@@ -2010,6 +2029,8 @@ impl State {
     /// Leaves the setup assistant; after a mounted folder, open a first chat in it.
     fn finish_onboarding(&mut self, mounted: Option<String>) {
         self.onboarding = None;
+        self.setup_done = true;
+        self.persist();
         self.tab = Tab::Chat;
         if let Some(id) = mounted {
             let sess = self.current_session_mut();
@@ -2034,6 +2055,7 @@ impl State {
         let token = self.token_input.text.trim();
         if !token.is_empty() {
             ob.code = TextEdit::new(token);
+            ob.step = 2;
         }
         self.onboarding = Some(ob);
     }
@@ -4826,12 +4848,14 @@ fn chat_split(
     }
 }
 
-fn ob_edit(s: &mut State, which: u8) -> &mut TextEdit {
-    let ob = s.onboarding.as_mut().expect("onboarding screen");
-    match which {
-        1 => &mut ob.url,
-        2 => &mut ob.code,
-        _ => &mut ob.folder,
+fn ob_edit(s: &mut State, field: ObField) -> &mut TextEdit {
+    let ob = s
+        .onboarding
+        .get_or_insert_with(|| Onboarding::new(&Config::default()));
+    match field {
+        ObField::Url => &mut ob.url,
+        ObField::Code => &mut ob.code,
+        ObField::Folder => &mut ob.folder,
     }
 }
 
@@ -4843,6 +4867,7 @@ fn onboarding_screen(
     fg: Color,
     muted: Color,
     hover_bg: Color,
+    top_inset: f32,
 ) -> El {
     let step = ob.step;
     let title = if step == 1 {
@@ -4856,11 +4881,11 @@ fn onboarding_screen(
         "Choose a folder on this machine for Hermes to work in. The folder stays here; the hub only reaches it through your active mount."
     };
 
-    let mk_field = |key: &str, placeholder: &str, label: &str, which: u8| {
+    let mk_field = |key: &str, placeholder: &str, label: &str, which: ObField| {
         let input = match which {
-            1 => &ob.url,
-            2 => &ob.code,
-            _ => &ob.folder,
+            ObField::Url => &ob.url,
+            ObField::Code => &ob.code,
+            ObField::Folder => &ob.folder,
         };
         row()
             .w_full()
@@ -4894,7 +4919,7 @@ fn onboarding_screen(
                 let key = key.to_string();
                 move |_s: &mut State, tx: &mut Tx| {
                     // Step 2 arrives with the home folder prefilled: select it so typing replaces it.
-                    tx.focus_when_shown(&key, which == 3);
+                    tx.focus_when_shown(&key, which == ObField::Folder);
                 }
             })
     };
@@ -4970,12 +4995,14 @@ fn onboarding_screen(
                         "ob-url",
                         "http://100.64.0.1:7790",
                         "Hub address",
-                        1,
+                        ObField::Url,
                     ))
                     .child(
                         text("As printed by \"ciel init\" on the Hermes machine.")
                             .font(BADGE)
-                            .color(muted),
+                            .color(muted)
+                            .w_full()
+                            .wrap(),
                     ),
             )
             .child(
@@ -4984,11 +5011,18 @@ fn onboarding_screen(
                     .w_full()
                     .gap(6.0)
                     .child(text("Pairing code (or hub token)").font(LABEL_SM).color(fg))
-                    .child(mk_field("ob-code", "XXXX-XXXX", "Pairing code", 2))
+                    .child(mk_field(
+                        "ob-code",
+                        "XXXX-XXXX",
+                        "Pairing code",
+                        ObField::Code,
+                    ))
                     .child(
                         text("Eight characters, dashes optional. One code works for every device.")
                             .font(BADGE)
-                            .color(muted),
+                            .color(muted)
+                            .w_full()
+                            .wrap(),
                     ),
             );
     } else {
@@ -4997,11 +5031,18 @@ fn onboarding_screen(
             .w_full()
             .gap(6.0)
             .child(text("Folder to share with Hermes").font(LABEL_SM).color(fg))
-            .child(mk_field("ob-folder", "~/dev/project", "Folder to share", 3))
+            .child(mk_field(
+                "ob-folder",
+                "~/dev/project",
+                "Folder to share",
+                ObField::Folder,
+            ))
             .child(
-                text("Absolute path or ~/..., for example ~/dev or ~/Documents.")
+                text("Absolute path or ~/..., for example ~/dev or ~/code.")
                     .font(BADGE)
-                    .color(muted),
+                    .color(muted)
+                    .w_full()
+                    .wrap(),
             );
         if cfg!(target_os = "macos") {
             // Desktop and Documents usually live in iCloud Drive on macOS; two writers on the
@@ -5045,7 +5086,8 @@ fn onboarding_screen(
         .h_full()
         .fill(bg)
         .px(24.0)
-        .py(20.0)
+        .pt(20.0 + top_inset)
+        .pb(20.0)
         .center()
         .child(body)
 }
@@ -5063,12 +5105,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let hover_bg = fg.alpha(0.06);
     let pressed_bg = fg.alpha(0.10);
 
-    if let Some(ob) = &s.onboarding {
-        return onboarding_screen(ob, bg, border, fg, muted, hover_bg);
-    }
-
     // Top WindowTitlebar (directly from rune_kit::shell::WindowTitlebar + OpenCode's chrome_insets)
     let insets = cx.chrome_insets();
+    if let Some(ob) = &s.onboarding {
+        return onboarding_screen(ob, bg, border, fg, muted, hover_bg, insets.top);
+    }
+
     let sidebar_btn = el()
         .key("toggle-sidebar")
         .role("button")

@@ -187,13 +187,34 @@ fn reachable_urls(host: &str, port: u16) -> Vec<String> {
     urls
 }
 
+/// The listen address lands in a systemd unit and a launchd plist verbatim: accept only what an
+/// IP address or a hostname can contain.
+fn valid_listen_address(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']'))
+}
+
+/// `XDG_CONFIG_HOME` when the caller set one: a service starts with a clean environment and
+/// would otherwise look for `config.toml` in `~/.config` while `ciel init` wrote it elsewhere.
+fn xdg_config_home_env() -> Option<String> {
+    std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
 fn service_unit_linux(exe: &Path, host: &str, port: u16) -> String {
+    let env = xdg_config_home_env()
+        .map(|v| format!("Environment=XDG_CONFIG_HOME={v}\n"))
+        .unwrap_or_default();
     format!(
         "[Unit]\n\
          Description=Ciel hub (remote workspace bridge for Hermes Agent)\n\
          After=network-online.target\n\
          \n\
          [Service]\n\
+         {env}\
          ExecStart={} serve --host {} --port {}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
@@ -206,7 +227,21 @@ fn service_unit_linux(exe: &Path, host: &str, port: u16) -> String {
     )
 }
 
+fn plist_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn launchd_plist(exe: &Path, host: &str, port: u16) -> String {
+    let env = xdg_config_home_env()
+        .map(|v| {
+            format!(
+                "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>XDG_CONFIG_HOME</key><string>{}</string>\n  </dict>\n",
+                plist_escape(&v)
+            )
+        })
+        .unwrap_or_default();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -222,11 +257,12 @@ fn launchd_plist(exe: &Path, host: &str, port: u16) -> String {
              <string>--port</string>\n\
              <string>{}</string>\n\
            </array>\n\
+         {env}\
            <key>RunAtLoad</key><true/>\n\
            <key>KeepAlive</key><true/>\n\
          </dict>\n\
          </plist>\n",
-        exe.display(),
+        plist_escape(&exe.to_string_lossy()),
         host,
         port
     )
@@ -249,9 +285,20 @@ fn install_service(exe: &Path, host: &str, port: u16) -> Result<bool> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let status = Command::new("launchctl")
+        // `bootout` returns before launchd has finished tearing the old job down; bootstrap
+        // right after it is refused with "already in use". Retry for a few seconds.
+        let mut status = Command::new("launchctl")
             .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
             .status();
+        for _ in 0..10 {
+            if matches!(&status, Ok(s) if s.success()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            status = Command::new("launchctl")
+                .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
+                .status();
+        }
         match status {
             Ok(s) if s.success() => Ok(true),
             Ok(_) => {
@@ -321,11 +368,15 @@ async fn wait_for_health(port: u16, timeout: Duration) -> bool {
 }
 
 /// Registers (or leaves alone) the `ciel` MCP server in Hermes through `hermes mcp add`.
-/// Returns a line describing what happened.
-fn register_mcp(exe: &Path, local_url: &str, token: &str, yes: bool) -> Result<String> {
+/// Returns a line describing what happened. `hermes_home` is the profile directory: Hermes
+/// picks its profile from `HERMES_HOME`, so the server lands in the profile the user chose.
+///
+/// Nothing is passed with `--env`: `ciel mcp` reads the hub address and token from
+/// `config.toml` itself, which keeps the token out of `hermes mcp add`'s command line.
+fn register_mcp(exe: &Path, hermes_home: &Path, yes: bool) -> Result<String> {
     let hermes = which("hermes")
         .ok_or_else(|| anyhow!("`hermes` not found on PATH: register the MCP server later"))?;
-    if hermes_already_has(&hermes, "ciel") {
+    if hermes_already_has(&hermes, hermes_home, "ciel") {
         return Ok("already registered in Hermes (left untouched)".to_string());
     }
     if !confirm(
@@ -336,22 +387,18 @@ fn register_mcp(exe: &Path, local_url: &str, token: &str, yes: bool) -> Result<S
         return Ok("skipped (register it later with `hermes mcp add ciel ...`)".to_string());
     }
     let exe_str = exe.to_string_lossy().to_string();
-    let url_env = format!("CIEL_URL={local_url}");
-    let token_env = format!("CIEL_TOKEN={token}");
     let args = [
         "mcp",
         "add",
         "ciel",
         "--command",
         exe_str.as_str(),
-        "--env",
-        url_env.as_str(),
-        token_env.as_str(),
         "--args",
         "mcp",
     ];
     let mut child = Command::new(&hermes)
         .args(args)
+        .env("HERMES_HOME", hermes_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -369,9 +416,10 @@ fn register_mcp(exe: &Path, local_url: &str, token: &str, yes: bool) -> Result<S
     Ok("registered in Hermes as MCP server `ciel`".to_string())
 }
 
-fn hermes_already_has(hermes: &Path, name: &str) -> bool {
+fn hermes_already_has(hermes: &Path, hermes_home: &Path, name: &str) -> bool {
     let Ok(out) = Command::new(hermes)
         .args(["mcp", "list", "--json"])
+        .env("HERMES_HOME", hermes_home)
         .output()
     else {
         return false;
@@ -489,6 +537,10 @@ pub async fn run(args: InitArgs) -> Result<()> {
         }
     };
 
+    if !valid_listen_address(&host) {
+        bail!("listen address `{host}` is not an IP address or a hostname");
+    }
+
     let mut cfg = Config::load().unwrap_or_default();
     if cfg.token.is_empty() {
         cfg.token = pairing::generate_token();
@@ -538,39 +590,27 @@ pub async fn run(args: InitArgs) -> Result<()> {
     println!();
 
     let local_url = format!("http://127.0.0.1:{port}");
-    let healthy = if service_ok {
-        wait_for_health(port, Duration::from_secs(15)).await
-    } else {
-        false
-    };
+    // A hub the user already runs answers right away; one the service just started needs a
+    // moment; neither is an error worth stopping for.
+    let mut healthy =
+        wait_for_health(port, Duration::from_secs(if service_ok { 15 } else { 3 })).await;
     if !healthy {
         println!(
             "  The hub is not answering on {local_url} yet. Start it in another terminal with:"
         );
         println!("    {} serve --host {host} --port {port}", exe.display());
         if is_tty() && !args.no_mcp {
-            print!("  Press Enter once it is running (or Ctrl-C to skip the Hermes step): ");
+            print!("  Press Enter once it is running (anything else skips the Hermes step): ");
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
+            healthy = wait_for_health(port, Duration::from_secs(3)).await;
         }
-    }
-
-    if args.no_mcp {
-        println!("  Hermes MCP: skipped (--no-mcp)");
-    } else if wait_for_health(port, Duration::from_secs(3)).await {
-        match register_mcp(&exe, &local_url, &cfg.token, args.yes) {
-            Ok(msg) => println!("  Hermes MCP: {msg}"),
-            Err(e) => println!("  Hermes MCP: not registered ({e})"),
-        }
-    } else {
-        println!(
-            "  Hermes MCP: not registered yet — once the hub answers, run:\n    hermes mcp add ciel --command {} --env CIEL_URL={local_url} CIEL_TOKEN=<token de ~/.config/ciel/config.toml> --args mcp",
-            exe.display()
-        );
     }
     println!();
 
+    // The pairing code comes before the Hermes step: if the user interrupts the MCP
+    // registration, they still leave with what they need to set up their devices.
     println!("──────────────────────────────────────────────────────────");
     println!("  Open Ciel on your Mac or PC and enter:");
     println!();
@@ -582,6 +622,21 @@ pub async fn run(args: InitArgs) -> Result<()> {
     println!();
     println!("  The code stays valid until you re-run `ciel init --rotate-pair`.");
     println!("──────────────────────────────────────────────────────────");
+    println!();
+
+    if args.no_mcp {
+        println!("  Hermes MCP: skipped (--no-mcp)");
+    } else if healthy {
+        match register_mcp(&exe, &target.dir, args.yes) {
+            Ok(msg) => println!("  Hermes MCP: {msg}"),
+            Err(e) => println!("  Hermes MCP: not registered ({e})"),
+        }
+    } else {
+        println!(
+            "  Hermes MCP: not registered yet — once the hub answers, run:\n    hermes mcp add ciel --command {} --args mcp",
+            exe.display()
+        );
+    }
     Ok(())
 }
 
@@ -676,5 +731,21 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         format!("{n}-{}", std::process::id())
+    }
+
+    #[test]
+    fn listen_address_rejects_shell_and_unit_syntax() {
+        assert!(valid_listen_address("127.0.0.1"));
+        assert!(valid_listen_address("0.0.0.0"));
+        assert!(valid_listen_address("::1"));
+        assert!(valid_listen_address("hub.tailnet.ts.net"));
+        assert!(!valid_listen_address(""));
+        assert!(!valid_listen_address("127.0.0.1; rm -rf ~"));
+        assert!(!valid_listen_address("host\nExecStart=/bin/sh"));
+    }
+
+    #[test]
+    fn plist_escape_keeps_xml_well_formed() {
+        assert_eq!(plist_escape("/Users/a&b/<c>"), "/Users/a&amp;b/&lt;c&gt;");
     }
 }

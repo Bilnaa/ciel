@@ -6,7 +6,12 @@ Ciel moves conversations, files and terminal input between a machine running Her
 a client machine:
 
 - the hub (`ciel serve`) listens on a loopback address by default and requires a bearer
-  token on every route except `/health`;
+  token on every route except `/health` and `POST /pair`;
+- `POST /pair` trades the short code in `<state dir>/pairing.json` for the hub token. It
+  refuses more than 8 wrong codes per minute per client and answers `404` when no pairing file
+  exists, so a hub that was never paired has nothing to guess. `ciel init --rotate-pair`
+  replaces the file and takes effect immediately. Treat the code like the token: anyone who can
+  reach the hub and knows it gets a token;
 - the client mounts a folder on the remote machine through `ciel connect` — the executor
   only reads, writes and runs inside that mounted root;
 - the MCP server (`ciel mcp`) exposes those mounts to the Hermes agent.

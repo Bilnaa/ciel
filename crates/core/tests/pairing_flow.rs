@@ -63,6 +63,33 @@ async fn hub_without_pairing_file_refuses_to_pair() {
 }
 
 #[tokio::test]
+async fn rotating_the_pairing_file_takes_effect_without_restart() {
+    let dir = temp_dir("pair-rotate");
+    let url = spawn_hub(dir.clone(), "tok-123").await;
+    let anon = HubClient::new(url, String::new());
+    // No pairing file yet: the route does not exist for clients.
+    assert!(anon.pair("ABCD-EFGH").await.is_err());
+
+    // `ciel init --rotate-pair` writes the file while the hub keeps running.
+    pairing::write_pairing_file(&dir.join("pairing.json"), "WXYZ-2345").unwrap();
+    assert!(anon.pair("ABCD-EFGH").await.is_err());
+    assert_eq!(anon.pair("wxyz 2345").await.unwrap(), "tok-123");
+
+    // And the file itself is owner-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("pairing.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn repeated_wrong_codes_are_rate_limited() {
     let dir = temp_dir("pair-flood");
     pairing::write_pairing_file(&dir.join("pairing.json"), "ABCD-EFGH").unwrap();

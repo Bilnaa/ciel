@@ -122,8 +122,10 @@ offers to:
   the address you choose (`127.0.0.1` for this machine only, `0.0.0.0` to let Tailscale or
   the LAN reach it);
 - register the MCP server in Hermes through its own CLI, `hermes mcp add ciel --command ciel
-  --env CIEL_URL=... CIEL_TOKEN=... --args mcp` — Hermes validates the connection and writes
-  its configuration itself.
+  --args mcp`, in the profile you chose — Hermes validates the connection and writes its
+  configuration itself. Nothing is passed with `--env`: `ciel mcp` reads the hub address and
+  token from `config.toml`, so the token stays out of the command line. The option is only
+  offered once the hub answers, since Hermes checks the connection before registering.
 
 It ends with the two values the client needs:
 
@@ -141,8 +143,10 @@ codes are rate limited (8 per minute), and `ciel init --rotate-pair` replaces it
 
 ### 2. On the Mac or PC: open Ciel
 
-On first launch, when there is no token in the configuration, the application opens on
-the setup assistant instead of the chat:
+On first launch the application opens on the setup assistant instead of the chat, when
+there is no token in the configuration or when the assistant has not been completed once.
+When `ciel init` ran on this same machine, the token is already there and the assistant
+opens directly on step 2:
 
 1. **Connect to your hub** — enter the hub address and the pairing code (or the token
    itself). *Connect* tests the hub (`/health`), exchanges the code (`/pair`), checks the
@@ -150,7 +154,8 @@ the setup assistant instead of the chat:
 2. **Share a folder with Hermes** — pick a folder on this machine; it is mounted through the
    hub and a first chat opens in it. *Skip for now* leaves the chat without a workspace. On
    macOS the assistant warns against folders synced with iCloud Drive (Desktop, Documents):
-   two programs writing the same files is how work gets duplicated or lost.
+   two programs writing the same files is how work gets duplicated or lost. A plain path such
+   as `~/dev` or `~/code` is the safe choice.
 
 Nothing else is needed. A configured installation can run the assistant again from
 **Settings → Connection → Setup assistant**, or by starting the application with
@@ -165,7 +170,8 @@ The assistant is a convenience, not a requirement:
 - a client machine without the application: `ciel config --set-server http://<host>:7790
   --set-token <token>` then `ciel connect .`;
 - the MCP server entry can also be written by hand: `mcp_servers.ciel` with
-  `command: ciel`, `args: ["mcp"]`, `env: { CIEL_URL, CIEL_TOKEN }`.
+  `command: ciel` and `args: ["mcp"]`; add `env: { CIEL_URL, CIEL_TOKEN }` only to point it
+  at another hub than `config.toml` describes.
 
 ## Workspaces
 

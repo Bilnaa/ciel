@@ -21,8 +21,8 @@ const CODE_LEN: usize = 8;
 const TOKEN_LEN: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairingFile {
-    pub code: String,
+struct PairingFile {
+    code: String,
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
@@ -52,10 +52,15 @@ pub fn generate_token() -> String {
     pick(TOKEN_ALPHABET, TOKEN_LEN)
 }
 
+/// Longest input `normalize_code` looks at: the route is unauthenticated, so a huge body must
+/// not turn into a huge allocation. A code is 8 characters, a token 32.
+const MAX_CODE_INPUT: usize = 64;
+
 /// Canonical form of a typed code: uppercase, without separators or whitespace.
 pub fn normalize_code(input: &str) -> String {
     input
         .chars()
+        .take(MAX_CODE_INPUT)
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_uppercase())
         .collect()
@@ -108,19 +113,11 @@ pub fn read_pairing_file(path: &Path) -> Option<String> {
 
 /// Writes the pairing file with owner-only permissions.
 pub fn write_pairing_file(path: &Path, code: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let body = serde_json::to_string_pretty(&PairingFile {
         code: format_code(code),
     })?;
-    std::fs::write(path, body).with_context(|| format!("failed to write {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::config::write_private(path, &body)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[cfg(test)]

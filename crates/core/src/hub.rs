@@ -4,7 +4,7 @@ use crate::protocol::{
 };
 use anyhow::Result;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -151,8 +151,9 @@ pub struct HubState {
     sessions: Mutex<HashMap<String, String>>,
     chats: Mutex<HashMap<String, Arc<ChatRun>>>,
     http: reqwest::Client,
-    /// Pairing code from `<state dir>/pairing.json`; `None` disables the route.
-    pair_code: Option<String>,
+    /// `<state dir>/pairing.json`. Read on every `POST /pair` so `ciel init --rotate-pair`
+    /// takes effect without restarting the hub; a missing file disables the route.
+    pairing_file: PathBuf,
     /// Failed `/pair` attempts: (count in the current window, window start).
     pair_guard: Mutex<PairGuard>,
 }
@@ -204,7 +205,7 @@ impl HubState {
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        let pair_code = crate::pairing::read_pairing_file(&state_dir.join("pairing.json"));
+        let pairing_file = state_dir.join("pairing.json");
         Arc::new(Self {
             cfg,
             workspaces: Mutex::new(HashMap::new()),
@@ -218,7 +219,7 @@ impl HubState {
                 .timeout(Duration::from_secs(600))
                 .build()
                 .expect("reqwest client"),
-            pair_code,
+            pairing_file,
             pair_guard: Mutex::new(PairGuard::default()),
         })
     }
@@ -239,7 +240,11 @@ impl HubState {
 pub fn router(state: Arc<HubState>) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/pair", post(pair_endpoint))
+        // The one unauthenticated route: a 4 KiB body is more than a code or a token ever needs.
+        .route(
+            "/pair",
+            post(pair_endpoint).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/workspaces", get(list_workspaces))
         .route("/workspaces/{id}/call", post(call_workspace))
         .route("/workspaces/{id}/name", put(rename_workspace))
@@ -259,7 +264,7 @@ pub fn router(state: Arc<HubState>) -> Router {
 
 pub async fn serve(host: &str, port: u16, cfg: HubConfig) -> Result<()> {
     let state = HubState::new(cfg);
-    let pairing = state.pair_code.is_some();
+    let pairing = crate::pairing::read_pairing_file(&state.pairing_file).is_some();
     let app = router(state);
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -296,7 +301,7 @@ async fn pair_endpoint(
     State(state): State<Arc<HubState>>,
     Json(body): Json<PairRequest>,
 ) -> Response {
-    let Some(expected) = state.pair_code.as_deref() else {
+    let Some(expected) = crate::pairing::read_pairing_file(&state.pairing_file) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"ok": false, "error": "pairing_disabled"})),
@@ -317,7 +322,7 @@ async fn pair_endpoint(
             )
                 .into_response();
         }
-        if !crate::pairing::code_matches(expected, &body.code) {
+        if !crate::pairing::code_matches(&expected, &body.code) {
             guard.failures += 1;
             return (
                 StatusCode::UNAUTHORIZED,
