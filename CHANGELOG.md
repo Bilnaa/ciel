@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - Guided first-run setup. On the Hermes machine, `ciel init` finds the Hermes profile, fills the configuration from it (API server key, `state.db`), mints the hub token and a pairing code, offers to install the hub as a per-user service (systemd `--user` or LaunchAgent) and to register the MCP server through `hermes mcp add` instead of a hand-written block. It ends with the hub address and the pairing code to type on the client.
 - `POST /pair`: exchanges the pairing code for the hub token. Open without a token, rate limited (8 wrong codes per minute), `404` when no pairing file exists.
 - The application shows a setup assistant instead of the chat when no token is configured: connect to the hub (address + pairing code, tested before anything is saved), then choose a folder to share. Reachable again from Settings → Connection → Setup assistant, or with `--onboarding`.
+- On macOS, the assistant advises against sharing a folder that syncs with iCloud Drive (Desktop, Documents).
 - `~/.config/ciel/config.toml` is written owner-only (`0600`).
 
 ### Changed

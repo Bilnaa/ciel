@@ -148,7 +148,9 @@ the setup assistant instead of the chat:
    itself). *Connect* tests the hub (`/health`), exchanges the code (`/pair`), checks the
    token on an authenticated route, and only then writes the configuration.
 2. **Share a folder with Hermes** — pick a folder on this machine; it is mounted through the
-   hub and a first chat opens in it. *Skip for now* leaves the chat without a workspace.
+   hub and a first chat opens in it. *Skip for now* leaves the chat without a workspace. On
+   macOS the assistant warns against folders synced with iCloud Drive (Desktop, Documents):
+   two programs writing the same files is how work gets duplicated or lost.
 
 Nothing else is needed. A configured installation can run the assistant again from
 **Settings → Connection → Setup assistant**, or by starting the application with

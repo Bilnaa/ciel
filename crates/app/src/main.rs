@@ -4992,19 +4992,38 @@ fn onboarding_screen(
                     ),
             );
     } else {
-        body = body.child(
-            col()
-                .key("ob-folder-block")
-                .w_full()
-                .gap(6.0)
-                .child(text("Folder to share with Hermes").font(LABEL_SM).color(fg))
-                .child(mk_field("ob-folder", "~/dev/project", "Folder to share", 3))
-                .child(
-                    text("Absolute path or ~/..., for example ~/dev or ~/Documents.")
-                        .font(BADGE)
-                        .color(muted),
-                ),
-        );
+        let mut folder_block = col()
+            .key("ob-folder-block")
+            .w_full()
+            .gap(6.0)
+            .child(text("Folder to share with Hermes").font(LABEL_SM).color(fg))
+            .child(mk_field("ob-folder", "~/dev/project", "Folder to share", 3))
+            .child(
+                text("Absolute path or ~/..., for example ~/dev or ~/Documents.")
+                    .font(BADGE)
+                    .color(muted),
+            );
+        if cfg!(target_os = "macos") {
+            // Desktop and Documents usually live in iCloud Drive on macOS; two writers on the
+            // same folder is how files get duplicated or lost.
+            folder_block = folder_block.child(
+                el().key("ob-icloud")
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(7.0)
+                    .fill(hover_bg)
+                    .border(1.0, border)
+                    .child(
+                        text("Avoid folders synced with iCloud Drive (Desktop, Documents, or anything under iCloud Drive in Finder). Two programs writing the same files is how work gets duplicated or lost.")
+                            .font(LABEL_SM)
+                            .color(fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        body = body.child(folder_block);
     }
 
     if !ob.error.is_empty() {
