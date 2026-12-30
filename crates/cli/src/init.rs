@@ -348,6 +348,31 @@ fn install_service(exe: &Path, host: &str, port: u16) -> Result<bool> {
     }
 }
 
+/// Reads the answer of `loginctl show-user <uid> -p Linger --value`. Anything but a plain yes
+/// or no is unknown, and gets no warning.
+fn parse_linger(value: &str) -> Option<bool> {
+    match value.trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether systemd keeps this user's services running without an open session. `None` when
+/// the question does not apply (not Linux) or `loginctl` cannot answer.
+fn linger_enabled() -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let uid = Command::new("id").arg("-u").output().ok()?;
+    let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
+    let out = Command::new("loginctl")
+        .args(["show-user", &uid, "-p", "Linger", "--value"])
+        .output()
+        .ok()?;
+    parse_linger(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Waits for `GET /health` to answer on the loopback port.
 async fn wait_for_health(port: u16, timeout: Duration) -> bool {
     let client = reqwest::Client::builder()
@@ -583,6 +608,17 @@ pub async fn run(args: InitArgs) -> Result<()> {
                 "not started"
             }
         );
+        if ok && linger_enabled() == Some(false) {
+            println!();
+            println!(
+                "  Warning: lingering is off for your user, so systemd stops the hub when you"
+            );
+            println!(
+                "  log out and only starts it at your next login. To keep it running, and start"
+            );
+            println!("  it at boot, run:");
+            println!("    sudo loginctl enable-linger \"$(id -un)\"");
+        }
         ok
     } else {
         false
@@ -662,6 +698,13 @@ mod tests {
         assert_eq!(env.get("API_SERVER_PORT").map(String::as_str), Some("8642"));
         assert_eq!(env.get("EMPTY").map(String::as_str), Some(""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linger_is_only_off_when_loginctl_says_no() {
+        assert_eq!(parse_linger("no\n"), Some(false));
+        assert_eq!(parse_linger("yes\n"), Some(true));
+        assert_eq!(parse_linger(""), None);
     }
 
     #[test]

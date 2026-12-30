@@ -4,6 +4,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Added
+
+- On Linux, `ciel init` warns when lingering is off for the user: systemd then stops the hub at logout and only starts it at the next login. The README gives the command to turn it on.
+
 ## [2.1.0] - 2026-12-30
 
 ### Added
