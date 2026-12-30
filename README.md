@@ -71,9 +71,9 @@ Prebuilt files are attached to each [release](https://github.com/Bilnaa/ciel/rel
 Verify a download with the GitHub CLI:
 
 ```sh
-gh release verify v2.0.0 --repo Bilnaa/ciel                      # the release and its assets
-gh release verify-asset v2.0.0 ./Ciel-2.0.0-macos-arm64.zip --repo Bilnaa/ciel
-gh attestation verify ./Ciel-2.0.0-macos-arm64.zip --repo Bilnaa/ciel  # built by this repo's workflow
+gh release verify v2.1.0 --repo Bilnaa/ciel                      # the release and its assets
+gh release verify-asset v2.1.0 ./Ciel-2.1.0-macos-arm64.zip --repo Bilnaa/ciel
+gh attestation verify ./Ciel-2.1.0-macos-arm64.zip --repo Bilnaa/ciel  # built by this repo's workflow
 ```
 
 ## Building
@@ -144,7 +144,8 @@ codes are rate limited (8 per minute), and `ciel init --rotate-pair` replaces it
 ### 2. On the Mac or PC: open Ciel
 
 On first launch the application opens on the setup assistant instead of the chat, when
-there is no token in the configuration or when the assistant has not been completed once.
+there is no token in the configuration, or when no folder is shared yet and the assistant
+has not been completed or skipped once.
 When `ciel init` ran on this same machine, the token is already there and the assistant
 opens directly on step 2:
 

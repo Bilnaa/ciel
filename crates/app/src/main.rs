@@ -1271,8 +1271,10 @@ impl State {
         let active_workspace = sessions[active_session].workspace_id.clone();
         // A fresh install has no token, and an install where `ciel init` already wrote one
         // still has no folder shared: show the setup assistant until it has been done once.
+        // Folders saved by an earlier version mean the setup was done before the flag existed.
+        let setup_done = saved.setup_done || !saved.workspaces.is_empty();
         let force_onboarding = std::env::args().any(|a| a == "--onboarding");
-        let onboarding = if force_onboarding || cfg.token.trim().is_empty() || !saved.setup_done {
+        let onboarding = if force_onboarding || cfg.token.trim().is_empty() || !setup_done {
             Some(Onboarding::new(&cfg))
         } else {
             None
@@ -1289,7 +1291,7 @@ impl State {
             tab: Tab::Chat,
             settings_page: SettingsPage::Appearance,
             dark_override: saved.dark_override,
-            setup_done: saved.setup_done,
+            setup_done,
             sidebar_open: true,
             picker_open: false,
             picker_query: TextEdit::new(""),
@@ -2026,6 +2028,14 @@ impl State {
         }
     }
 
+    /// Shows a failed step 2 mount in the assistant and gives its button back.
+    fn onboarding_mount_failed(&mut self, error: &str) {
+        if let Some(ob) = self.onboarding.as_mut().filter(|o| o.step == 2 && o.busy) {
+            ob.busy = false;
+            ob.error = error.to_string();
+        }
+    }
+
     /// Leaves the setup assistant; after a mounted folder, open a first chat in it.
     fn finish_onboarding(&mut self, mounted: Option<String>) {
         self.onboarding = None;
@@ -2407,6 +2417,7 @@ impl State {
             Ok(ex) => ex,
             Err(e) => {
                 self.status = format!("Mount failed: {e}");
+                self.onboarding_mount_failed(&format!("Mount failed: {e}"));
                 return;
             }
         };
@@ -2437,6 +2448,7 @@ impl State {
     fn start_mount(&mut self, req: RegisterRequest, executor: Executor) {
         let Some(client) = self.client() else {
             self.status = "Configure server URL first".to_string();
+            self.onboarding_mount_failed("Configure server URL first");
             return;
         };
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -2824,7 +2836,12 @@ impl State {
                     self.folders_error = format!("Hub error: {e}");
                 }
                 UiEvent::Mounted(Ok(ws)) => {
-                    let onboard_mount = self.onboarding.as_ref().is_some_and(|ob| ob.step == 2);
+                    // `busy` tells the assistant's own mount from a saved folder remounting at
+                    // launch, which must not close the assistant.
+                    let onboard_mount = self
+                        .onboarding
+                        .as_ref()
+                        .is_some_and(|ob| ob.step == 2 && ob.busy);
                     let mounted_ws_id = ws.id.clone();
                     self.mounted_id = Some(ws.id.clone());
                     self.active_workspace = Some(ws.id.clone());
@@ -2845,10 +2862,7 @@ impl State {
                 }
                 UiEvent::Mounted(Err(e)) => {
                     self.status = format!("Mount error: {e}");
-                    if let Some(ob) = self.onboarding.as_mut() {
-                        ob.busy = false;
-                        ob.error = format!("Mount failed: {e}");
-                    }
+                    self.onboarding_mount_failed(&format!("Mount failed: {e}"));
                     if self.new_ws_open {
                         self.new_ws_error = e;
                     }
