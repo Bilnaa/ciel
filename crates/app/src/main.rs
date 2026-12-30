@@ -360,6 +360,10 @@ enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
     /// `None` = the hub predates agents and modes.
+    /// An event of a chat round, with the number of the round.
+    Round(u64, Box<UiEvent>),
+    /// Session whose round could not be stopped, and why.
+    StopFailed(String, String),
     Agents {
         hub: String,
         res: Result<Option<Vec<AgentInfo>>, String>,
@@ -1070,8 +1074,24 @@ enum ObField {
 struct QueuedPrompt {
     session: String,
     workspace: Option<String>,
+    agent: Option<String>,
     prompt: String,
     mode: ChatMode,
+}
+
+/// Sends the events of one chat round, marked with its number.
+struct RoundTx {
+    round: u64,
+    tx: Sender<UiEvent>,
+}
+
+impl RoundTx {
+    /// False once the window is gone.
+    fn send(&self, ev: UiEvent) -> bool {
+        self.tx
+            .send(UiEvent::Round(self.round, Box::new(ev)))
+            .is_ok()
+    }
 }
 
 /// First-run onboarding: the screens a fresh install shows instead of the chat.
@@ -1221,6 +1241,15 @@ struct State {
     stream_abort: Option<tokio::task::AbortHandle>,
     /// Session the running round belongs to, which need not be the open one.
     stream_key: Option<String>,
+    /// Hub the running round was sent to: Settings may name another one since.
+    stream_client: Option<HubClient>,
+    /// Number of the latest round. Events still in the channel from an earlier one are dropped.
+    round: u64,
+    /// Session the error in `status` is about.
+    error_session: Option<String>,
+    /// Hub in use, as saved; the inputs below may hold an edit in progress.
+    hub_url: String,
+    hub_token: String,
     /// Folders being announced again after a launch: they do not become the active one.
     remounting: std::collections::HashSet<String>,
     stream_started: Option<std::time::Instant>,
@@ -1438,6 +1467,11 @@ impl State {
             agents_loading: false,
             remounting: std::collections::HashSet::new(),
             stream_key: None,
+            stream_client: None,
+            round: 0,
+            error_session: None,
+            hub_url: cfg.server_url.trim().to_string(),
+            hub_token: cfg.token.trim().to_string(),
             agents_error: String::new(),
             enabled_agents: saved.enabled_agents,
             last_agent: saved.last_agent,
@@ -1507,7 +1541,7 @@ impl State {
     }
 
     fn hub_address(&self) -> &str {
-        self.server_input.text.trim()
+        &self.hub_url
     }
 
     /// Whether the hub now configured enforces modes; `None` until it said so itself.
@@ -1542,14 +1576,19 @@ impl State {
     /// Agent a session talks to; `None` = the hub's own. Until its first message a session
     /// follows the user's choice, which may be known only after it was created.
     fn agent_of(&self, sess: &SessionRecord) -> Option<String> {
-        if sess.agent.is_some() || !sess.messages.is_empty() {
+        if !sess.messages.is_empty() {
             return sess.agent.clone();
         }
+        // An older hub ignores the choice and answers with its own agent.
+        if self.modes_supported() == Some(false) {
+            return None;
+        }
+        // A choice made before the agent was turned off no longer counts.
+        let last = sess.agent.as_deref().or(self.last_agent.as_deref());
         let offered = self.offered_agents();
         if offered.is_empty() {
-            return self.last_agent.clone();
+            return last.map(String::from);
         }
-        let last = self.last_agent.as_deref();
         offered
             .iter()
             .find(|a| Some(a.id.as_str()) == last)
@@ -1623,7 +1662,11 @@ impl State {
 
     /// Whether the open session ends on a plan the user can have carried out.
     fn plan_ready(&self) -> bool {
-        !self.streaming
+        !self.streaming_here()
+            && !self
+                .prompt_queue
+                .iter()
+                .any(|q| q.session == self.current_session().key)
             && self.current_session().messages.last().is_some_and(|m| {
                 m.role == "Hermes"
                     && m.mode == ChatMode::Plan
@@ -1639,14 +1682,25 @@ impl State {
         let sess = self.current_session_mut();
         sess.mode = ChatMode::Build;
         // The folder the plan is about, whatever else was opened since.
-        let (session, workspace) = (sess.key.clone(), sess.workspace_id.clone());
-        self.active_workspace = workspace.clone();
-        self.dispatch_prompt(QueuedPrompt {
-            session,
-            workspace,
+        let item = QueuedPrompt {
+            session: sess.key.clone(),
+            workspace: sess.workspace_id.clone(),
+            agent: sess.agent.clone(),
             prompt: "Carry out the plan above.".to_string(),
             mode: ChatMode::Build,
-        });
+        };
+        self.active_workspace = item.workspace.clone();
+        self.submit(item);
+    }
+
+    /// Sends a prompt, or queues it behind the round in progress.
+    fn submit(&mut self, item: QueuedPrompt) {
+        if self.streaming {
+            self.prompt_queue.push_back(item);
+            self.status = format!("Queued ({})", self.prompt_queue.len());
+        } else {
+            self.dispatch_prompt(item);
+        }
     }
 
     /// Why a prompt cannot go out in this mode now. An older hub would silently run an Ask or
@@ -1657,11 +1711,11 @@ impl State {
         }
         let label = mode.label();
         Some(if self.modes_supported() == Some(false) {
-            format!("Error: this hub is too old for {label} mode. Update Ciel on the Hermes machine, or switch to Build.")
+            format!("this hub is too old for {label} mode. Update Ciel on the Hermes machine, or switch to Build.")
         } else if self.agents_error.is_empty() {
             format!("Checking that the hub supports {label} mode. Send again in a moment.")
         } else {
-            format!("Error: the hub did not answer: {}", self.agents_error)
+            format!("the hub did not answer: {}", self.agents_error)
         })
     }
 
@@ -1671,8 +1725,12 @@ impl State {
             let Some(next) = self.prompt_queue.front() else {
                 return;
             };
-            if let Some(why) = self.mode_refusal(next.mode) {
-                self.status = why;
+            // Not known yet: the answer about agents resumes the queue. A definite refusal is
+            // written in the session, so it does not hold back the prompts behind it.
+            if next.mode.read_only() && self.modes_supported().is_none() {
+                if !self.agents_loading {
+                    self.refresh_agents();
+                }
                 return;
             }
             if let Some(next) = self.prompt_queue.pop_front() {
@@ -1930,12 +1988,10 @@ impl State {
     }
 
     fn client(&self) -> Option<HubClient> {
-        let server = self.server_input.text.trim();
-        let token = self.token_input.text.trim();
-        if server.is_empty() {
+        if self.hub_url.is_empty() {
             return None;
         }
-        Some(HubClient::new(server, token))
+        Some(HubClient::new(&self.hub_url, &self.hub_token))
     }
 
     fn create_session(&mut self) {
@@ -2190,6 +2246,9 @@ impl State {
             self.stop_streaming();
         }
         self.sessions.remove(idx);
+        let sessions = &self.sessions;
+        self.prompt_queue
+            .retain(|q| sessions.iter().any(|s| s.key == q.session));
         self.selected_sessions.clear();
         self.selection_anchor = None;
         if self.active_session >= self.sessions.len() {
@@ -2220,6 +2279,9 @@ impl State {
             }
             self.sessions.remove(idx);
         }
+        let sessions = &self.sessions;
+        self.prompt_queue
+            .retain(|q| sessions.iter().any(|s| s.key == q.session));
         self.selected_sessions.clear();
         self.selection_anchor = None;
         if self.active_session >= self.sessions.len() {
@@ -2819,23 +2881,22 @@ impl State {
         let sess = self.current_session();
         let (session, mode) = (sess.key.clone(), sess.mode);
         if let Some(why) = self.mode_refusal(mode) {
-            self.status = why;
+            self.status = format!("Error: {why}");
+            self.error_session = Some(session);
             self.refresh_agents();
             return;
         }
         self.prompt_input = TextEdit::new("");
+        let agent = self.agent_of(self.current_session());
+        self.current_session_mut().agent = agent.clone();
         let item = QueuedPrompt {
             session,
             workspace: self.active_workspace.clone(),
+            agent,
             prompt,
             mode,
         };
-        if self.streaming {
-            self.prompt_queue.push_back(item);
-            self.status = format!("Queued ({})", self.prompt_queue.len());
-            return;
-        }
-        self.dispatch_prompt(item);
+        self.submit(item);
     }
 
     /// Stops the round in progress, in Hermes too, and drops what its session had queued.
@@ -2845,9 +2906,18 @@ impl State {
         }
         if let Some(key) = self.stream_key.take() {
             self.prompt_queue.retain(|q| q.session != key);
-            if let Some(client) = self.client() {
+            if let Some(client) = self.stream_client.take() {
+                let tx = self.tx.clone();
+                let waker = self.waker.clone();
                 self.rt.spawn(async move {
-                    let _ = client.stop_chat(&key).await;
+                    if let Err(e) = client.stop_chat(&key).await {
+                        let _ = tx.send(UiEvent::StopFailed(key, e.to_string()));
+                        if let Ok(g) = waker.lock() {
+                            if let Some(w) = g.as_ref() {
+                                w();
+                            }
+                        }
+                    }
                 });
             }
         }
@@ -2861,6 +2931,7 @@ impl State {
         let QueuedPrompt {
             session,
             workspace: ws,
+            agent,
             prompt,
             mode,
         } = item;
@@ -2871,7 +2942,6 @@ impl State {
         let Some(idx) = self.sessions.iter().position(|s| s.key == session) else {
             return;
         };
-        let agent = self.agent_of(&self.sessions[idx]);
         let (session_key, session_id) = {
             let sess = &mut self.sessions[idx];
             sess.agent = agent.clone();
@@ -2899,6 +2969,12 @@ impl State {
                 .push(message(next_id + 1, "Hermes", String::new()));
             (sess.key.clone(), sess.session_id.clone())
         };
+        if let Some(why) = self.mode_refusal(mode) {
+            self.push_error(session_key, &why);
+            return;
+        }
+        self.round += 1;
+        self.stream_client = Some(client.clone());
         self.stream_key = Some(session_key.clone());
         self.streaming = true;
         self.stream_started = Some(std::time::Instant::now());
@@ -2914,7 +2990,10 @@ impl State {
             agent,
             mode,
         };
-        let tx = self.tx.clone();
+        let tx = RoundTx {
+            round: self.round,
+            tx: self.tx.clone(),
+        };
         let waker = self.waker.clone();
         let handle = self.rt.spawn(async move {
             let mut done_in = 0u64;
@@ -3017,6 +3096,24 @@ impl State {
             }
         });
         self.stream_abort = Some(handle.abort_handle());
+    }
+
+    /// Ends a session's last answer on an error, shown in that session only.
+    fn push_error(&mut self, key: String, err: &str) {
+        let last = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.key == key)
+            .and_then(|s| s.messages.last_mut());
+        if let Some(last) = last {
+            if !last.content.is_empty() {
+                last.content.push_str("\n\n");
+            }
+            last.content.push_str(&format!("[error] {err}"));
+        }
+        self.status = format!("Error: {err}");
+        self.error_session = Some(key);
+        self.persist();
     }
 
     /// Pulls the title Hermes keeps for a session (same label as the Discord thread).
@@ -3124,6 +3221,8 @@ impl State {
         cfg.token = self.token_input.text.trim().to_string();
         match cfg.save() {
             Ok(_) => {
+                self.hub_url = cfg.server_url.clone();
+                self.hub_token = cfg.token.clone();
                 self.status = "Settings saved".to_string();
                 self.refresh_workspaces();
                 self.refresh_agents();
@@ -3136,7 +3235,19 @@ impl State {
         let mut changed = false;
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
+            let ev = match ev {
+                UiEvent::Round(n, ev) if n == self.round && self.streaming => *ev,
+                UiEvent::Round(..) => continue,
+                ev => ev,
+            };
             match ev {
+                UiEvent::Round(..) => {}
+                UiEvent::StopFailed(key, e) => {
+                    self.push_error(
+                        key,
+                        &format!("the agent may still be working, it could not be stopped: {e}"),
+                    );
+                }
                 UiEvent::Workspaces(Ok(list)) => {
                     // Union: the hub knows live registrations, we also keep ours so a hub
                     // restart never empties the picker before our mounts announce again.
@@ -3172,6 +3283,10 @@ impl State {
                             self.agents = list.unwrap_or_default();
                             self.agents_hub = hub;
                             self.agents_error.clear();
+                            // A prompt refused for want of this answer can go now.
+                            if !self.streaming && self.status.starts_with("Error:") {
+                                self.status = "Ready".to_string();
+                            }
                             let waiting = self.onboarding.as_ref().is_some_and(|o| o.step == 3);
                             if waiting && self.agents.len() < 2 {
                                 self.onboarding_next();
@@ -3193,6 +3308,8 @@ impl State {
                     let saved = cfg.save();
                     self.server_input = TextEdit::new(&url);
                     self.token_input = TextEdit::new(&token);
+                    self.hub_url = url.trim().to_string();
+                    self.hub_token = token.trim().to_string();
                     if let Some(ob) = self.onboarding.as_mut() {
                         ob.busy = false;
                         match saved {
@@ -3360,6 +3477,7 @@ impl State {
                     }
                     self.streaming = false;
                     self.stream_key = None;
+                    self.stream_client = None;
                     self.sync_media();
                     if let Some(sid) = title_for {
                         self.title_pending.remove(&sid);
@@ -3424,17 +3542,11 @@ impl State {
                     }
                 }
                 UiEvent::ChatError(err) => {
-                    if let Some(last) = self.stream_message() {
-                        if last.content.is_empty() {
-                            last.content = format!("[error] {err}");
-                        } else {
-                            last.content.push_str(&format!("\n\n[error] {err}"));
-                        }
-                    }
                     self.streaming = false;
-                    self.stream_key = None;
-                    self.status = format!("Error: {err}");
-                    self.persist();
+                    self.stream_client = None;
+                    if let Some(key) = self.stream_key.take() {
+                        self.push_error(key, &err);
+                    }
                     self.drain_queue();
                 }
                 UiEvent::ChatReconnecting { attempt, max } => {
@@ -6488,7 +6600,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .center_y()
                         .child(shimmer_text("working-shimmer", &label, LABEL_SM, muted, fg)),
                 );
-            } else if s.status.starts_with("Error:") || s.status.starts_with("Offline") {
+            } else if s.status.starts_with("Offline")
+                || s.status.starts_with("Error:") && s.error_session.as_ref() == Some(&sess.key)
+            {
                 msg_list = msg_list.child(
                     row()
                         .key("timeline-error")
@@ -6665,12 +6779,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // Except to a session left in Ask or Plan, which needs its way back to Build.
             let mode = s.current_session().mode;
             if s.modes_supported() != Some(false) || mode.read_only() {
-                pickers = pickers.child(picker_btn(MODE_PICKER, mode.label().to_string()));
+                pickers = pickers.child(
+                    picker_btn(MODE_PICKER, mode.label().to_string())
+                        .label(format!("Mode: {}", mode.label())),
+                );
             }
             let agent_name = s.current_agent_name();
             let offered = s.offered_agents();
             if offered.len() > 1 || offered.first().is_some_and(|a| a.id != agent_name) {
-                pickers = pickers.child(picker_btn(AGENT_PICKER, agent_name));
+                pickers = pickers.child(
+                    picker_btn(AGENT_PICKER, agent_name.clone())
+                        .label(format!("Agent: {agent_name}")),
+                );
             }
             let pickers = pickers.child(composer_ws_btn);
 
@@ -9139,6 +9259,27 @@ mod agent_tests {
         assert!(s.sessions[0].messages[0].content.starts_with("plan"));
         assert!(s.sessions[1].messages[0].content.is_empty());
 
+        // What a stopped round still had to say does not reach the next one.
+        s.streaming = true;
+        s.stream_key = Some("b".to_string());
+        s.round = 2;
+        let late = UiEvent::ChatDelta("late".to_string());
+        s.tx.send(UiEvent::Round(1, Box::new(late))).unwrap();
+        s.poll_events();
+        assert!(s.sessions[1].messages[0].content.is_empty());
+
+        // A queued prompt keeps the agent it was written for.
+        s.sessions[1].messages.clear();
+        s.last_agent = Some("coder".to_string());
+        s.sessions[1].mode = ChatMode::Build;
+        s.prompt_input = TextEdit::new("go");
+        s.send_prompt();
+        s.last_agent = Some("default".to_string());
+        assert_eq!(s.prompt_queue[0].agent.as_deref(), Some("coder"));
+        s.prompt_queue.clear();
+        s.streaming = false;
+        s.stream_key = None;
+
         // Half a plan is not offered for execution; a finished one is.
         s.active_session = 0;
         assert!(!s.plan_ready());
@@ -9147,7 +9288,7 @@ mod agent_tests {
 
         // What one hub supports says nothing about another.
         assert!(s.mode_refusal(ChatMode::Ask).is_none());
-        s.server_input = TextEdit::new("http://other:1");
+        s.hub_url = "http://other:1".to_string();
         assert!(s.mode_refusal(ChatMode::Ask).is_some());
         assert!(s.mode_refusal(ChatMode::Build).is_none());
 

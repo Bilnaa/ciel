@@ -85,6 +85,7 @@ impl HubClient {
     pub async fn list_agents(&self) -> Result<Option<Vec<AgentInfo>>> {
         let resp = self
             .auth(self.http.get(format!("{}/agents", self.base_url)))
+            .timeout(Duration::from_secs(15))
             .send()
             .await?;
         let status = resp.status();
@@ -253,11 +254,21 @@ impl HubClient {
 
     /// Interrupts the round a session has in progress, in Hermes too.
     pub async fn stop_chat(&self, session_key: &str) -> Result<()> {
-        self.auth(self.http.post(format!("{}/chat/stop", self.base_url)))
+        let resp = self
+            .auth(self.http.post(format!("{}/chat/stop", self.base_url)))
             .json(&json!({ "session_key": session_key }))
             .timeout(Duration::from_secs(15))
             .send()
             .await?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(anyhow!("this hub is too old to stop a round"));
+        }
+        if !status.is_success() {
+            let v: Value = resp.json().await.unwrap_or_default();
+            let detail = v["error"].as_str().unwrap_or("no detail");
+            return Err(anyhow!("HTTP {status}: {detail}"));
+        }
         Ok(())
     }
 
@@ -318,6 +329,11 @@ impl HubClient {
             }
         }
         outcome?;
+        if !st.done {
+            return Err(anyhow!(
+                "the hub closed the stream before the end of the answer"
+            ));
+        }
         Ok(st.session_id)
     }
 }
@@ -448,7 +464,11 @@ pub async fn run_mount_loop(
         };
         match polled {
             Ok(Some(req)) => {
-                let res = executor.execute(&req.op, &req.args).await;
+                // Unmounting also ends the command in progress.
+                let res = tokio::select! {
+                    _ = stop.changed() => break,
+                    res = executor.execute(&req.op, &req.args) => res,
+                };
                 let tool_resp = match res {
                     Ok(data) => ToolResponse {
                         workspace_id: ws_id.clone(),

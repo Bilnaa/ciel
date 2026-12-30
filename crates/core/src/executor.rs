@@ -400,22 +400,15 @@ impl Executor {
 
         let child = cmd.stdin(Stdio::null()).spawn()?;
         #[cfg(unix)]
-        let group = child.id();
+        let mut group = KillGroup(child.id());
         let waited =
             tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output()).await;
         let Ok(output) = waited else {
-            // The shell dies with `kill_on_drop`; what it started has to go too, or a command
-            // reported as failed keeps changing files.
-            #[cfg(unix)]
-            if let Some(pid) = group {
-                let _ = Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
             bail!("command timed out after {timeout_s}s");
         };
+        // Over: what it left in the background on purpose may stay.
+        #[cfg(unix)]
+        group.0.take();
         let output = output?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -452,6 +445,23 @@ impl Executor {
             "exit_code": out.status.code().unwrap_or(-1),
             "status": String::from_utf8_lossy(&out.stdout).to_string()
         }))
+    }
+}
+
+/// Kills a command's process group when dropped, on a timeout or an unmount. The shell dies with
+/// `kill_on_drop`; what it started has to go too, or it keeps changing files.
+#[cfg(unix)]
+struct KillGroup(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 

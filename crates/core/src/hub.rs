@@ -50,13 +50,34 @@ struct WorkspaceEntry {
 /// A tool call waiting for its mount loop, with what it needs to be checked again on delivery.
 struct Queued {
     req: ToolRequest,
+    /// When the caller stops waiting.
+    deadline: std::time::Instant,
     grant: Option<String>,
 }
 
 /// Next call to hand to the mount loop. A change accepted before an Ask or Plan round started
 /// must not run during it: it is answered with a refusal instead.
 fn next_request(ws: &mut WorkspaceEntry, rounds: &Rounds) -> Option<ToolRequest> {
-    while let Some(q) = ws.queue.pop_front() {
+    while let Some(mut q) = ws.queue.pop_front() {
+        // Nobody waits for the answer any more: it must not run.
+        if ws
+            .pending
+            .get(&q.req.req_id)
+            .is_none_or(|tx| tx.is_closed())
+        {
+            ws.pending.remove(&q.req.req_id);
+            continue;
+        }
+        if q.req.op == "exec" {
+            // The time spent in the queue counts, or a command reported as timed out goes on.
+            let left = q
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            let asked = q.req.args["timeout"].as_u64().unwrap_or(60);
+            if let Some(args) = q.req.args.as_object_mut() {
+                args.insert("timeout".into(), json!(asked.min(left.as_secs()).max(1)));
+            }
+        }
         if READ_OPS.contains(&q.req.op.as_str()) || rounds.may_change(q.grant.as_deref()) {
             return Some(q.req);
         }
@@ -184,20 +205,29 @@ impl Drop for FinishOnDrop {
     }
 }
 
-/// Asks Hermes to interrupt a run.
-async fn stop_run(http: &reqwest::Client, route: &AgentRoute, run_id: &str) {
-    let _ = http
+/// Asks Hermes to interrupt a run. A run it no longer knows counts as stopped.
+async fn stop_run(http: &reqwest::Client, route: &AgentRoute, run_id: &str) -> Result<(), String> {
+    let status = http
         .post(format!("{}/v1/runs/{run_id}/stop", route.base))
         .bearer_auth(&route.key)
         .timeout(Duration::from_secs(10))
         .send()
-        .await;
+        .await
+        .map_err(|e| e.to_string())?
+        .status();
+    if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!("Hermes HTTP {status}"))
+    }
 }
 
 /// Waits until Hermes reports the run as over. The event stream can break while the agent keeps
 /// working, and a read-only round must stay read-only until then. A run still going after an
-/// hour is asked to stop, and waited for all the same.
+/// hour is asked to stop, and waited for all the same. If Hermes refuses the key for a minute
+/// (it was changed), the run can never be followed again: the wait ends there.
 async fn wait_run_end(http: &reqwest::Client, route: &AgentRoute, run_id: &str) {
+    let mut refused = 0;
     for poll in 1u32.. {
         let sent = http
             .get(format!("{}/v1/runs/{run_id}", route.base))
@@ -206,20 +236,29 @@ async fn wait_run_end(http: &reqwest::Client, route: &AgentRoute, run_id: &str) 
             .send()
             .await;
         if let Ok(resp) = sent {
-            // Only 404 means the run is gone; a refused key says nothing about it.
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return;
             }
+            refused = if matches!(resp.status().as_u16(), 401 | 403) {
+                refused + 1
+            } else {
+                0
+            };
+            if refused >= 30 {
+                eprintln!("Hermes refuses the key of a running round: no longer following it");
+                return;
+            }
             let v: Value = resp.json().await.unwrap_or_default();
+            // `unknown`: Hermes was killed during the run, and does not replay it.
             if matches!(
                 v["status"].as_str(),
-                Some("completed" | "failed" | "cancelled" | "interrupted")
+                Some("completed" | "failed" | "cancelled" | "interrupted" | "unknown")
             ) {
                 return;
             }
         }
         if poll % 1800 == 0 {
-            stop_run(http, route, run_id).await;
+            let _ = stop_run(http, route, run_id).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -868,6 +907,7 @@ async fn call_workspace(
             .into_response();
     }
     let req_id = uuid::Uuid::new_v4().to_string();
+    let timeout = Duration::from_secs(req.timeout.clamp(1, 600));
     let (tx, rx) = oneshot::channel();
     {
         let mut map = state.workspaces.lock().await;
@@ -886,12 +926,12 @@ async fn call_workspace(
                 op: req.op,
                 args: req.args,
             },
+            deadline: std::time::Instant::now() + timeout,
             grant,
         });
         ws.notify.notify_one();
     }
 
-    let timeout = Duration::from_secs(req.timeout.clamp(1, 600));
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(resp)) => Json(resp).into_response(),
         Ok(Err(_)) => (
@@ -952,7 +992,7 @@ fn mode_instructions(mode: ChatMode, grant: &str) -> String {
         ChatMode::Build => format!(
             "Mode: BUILD, for this turn. You may edit files and run commands. Pass grant='{grant}' \
              to every remote_write, remote_patch and remote_exec call; it is only valid during \
-             this turn, so ignore older ones."
+             this turn, so ignore older ones. Give it to any subagent that has to change files."
         ),
     }
 }
@@ -1202,7 +1242,7 @@ async fn chat_endpoint(
                 stop.asked
             };
             if stop_now {
-                stop_run(&state_clone.http, &route, &run_id).await;
+                let _ = stop_run(&state_clone.http, &route, &run_id).await;
             }
             let events_url = format!("{base}/v1/runs/{run_id}/events");
             let resp = match state_clone
@@ -1403,6 +1443,7 @@ async fn chat_stop(
         .filter(|r| r.session_key == req.session_key)
         .cloned()
         .collect();
+    let mut error = None;
     for run in runs {
         let target = {
             let mut stop = run.stop.lock().unwrap();
@@ -1410,8 +1451,17 @@ async fn chat_stop(
             stop.run.clone()
         };
         if let Some((route, id)) = target {
-            stop_run(&state.http, &route, &id).await;
+            if let Err(e) = stop_run(&state.http, &route, &id).await {
+                error = Some(e);
+            }
         }
+    }
+    if let Some(error) = error {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": error})),
+        )
+            .into_response();
     }
     Json(json!({"ok": true})).into_response()
 }

@@ -242,6 +242,21 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
+            // Commands run in their own process group, which Ctrl-C does not reach: unmount first.
+            let stop_tx = std::sync::Arc::new(stop_tx);
+            tokio::spawn({
+                let stop_tx = stop_tx.clone();
+                async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        let _ = stop_tx.send(true);
+                        let unmounted = stop_tx.closed();
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), unmounted)
+                            .await;
+                        std::process::exit(130);
+                    }
+                }
+            });
+
             if let Some(p) = prompt {
                 let req = ChatRequest {
                     message: p,
