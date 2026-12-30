@@ -393,11 +393,23 @@ impl Executor {
         };
         cmd.current_dir(cwd)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
-        let output = tokio::time::timeout(Duration::from_secs(timeout_s), cmd.output())
-            .await
-            .map_err(|_| anyhow!("command timed out after {timeout_s}s"))??;
+        let child = cmd.stdin(Stdio::null()).spawn()?;
+        #[cfg(unix)]
+        let mut group = KillGroup(child.id());
+        let waited =
+            tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output()).await;
+        let Ok(output) = waited else {
+            bail!("command timed out after {timeout_s}s");
+        };
+        // Over: what it left in the background on purpose may stay.
+        #[cfg(unix)]
+        group.0.take();
+        let output = output?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -436,9 +448,40 @@ impl Executor {
     }
 }
 
+/// Kills a command's process group when dropped, on a timeout or an unmount. The shell dies with
+/// `kill_on_drop`; what it started has to go too, or it keeps changing files.
+#[cfg(unix)]
+struct KillGroup(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that timed out is reported as failed, so nothing it started may go on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_command_stops_its_children() {
+        let dir = std::env::temp_dir().join(format!("ciel-kill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec = Executor::new(dir.clone(), false, false).unwrap();
+        let args = json!({"command": "(sleep 2; touch late.txt) & wait", "timeout": 1});
+        assert!(exec.execute("exec", &args).await.is_err());
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert!(!dir.join("late.txt").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[tokio::test]
     async fn test_executor_roundtrip() {

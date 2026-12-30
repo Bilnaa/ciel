@@ -78,6 +78,70 @@ pub struct ChatRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub stream: bool,
+    /// Hermes profile that answers; `None` = the one the hub is configured with.
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub mode: ChatMode,
+}
+
+/// What a chat round may do to the mounted folders. The hub enforces it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMode {
+    /// Answers questions; reads only.
+    Ask,
+    /// Prepares a plan; reads only.
+    Plan,
+    /// Edits files and runs commands. Also what a client that predates modes gets.
+    #[default]
+    Build,
+}
+
+impl ChatMode {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Plan, Self::Build];
+
+    pub fn read_only(self) -> bool {
+        self != Self::Build
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Plan => "Plan",
+            Self::Build => "Build",
+        }
+    }
+}
+
+/// One agent the hub can reach, as listed by `GET /agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    /// Hermes profile name.
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    /// The profile the hub is configured with.
+    #[serde(default)]
+    pub is_default: bool,
+    /// The profile has the Ciel MCP server, so it can work in the mounted folders.
+    #[serde(default)]
+    pub workspace_tools: bool,
+    pub status: AgentStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Ready,
+    /// No `API_SERVER_KEY` in the profile: Hermes refuses such profiles.
+    NoKey,
+    KeyRefused,
+    /// The gateway does not serve this profile (`gateway.multiplex_profiles` off, or parked).
+    NotServed,
+    /// Hermes did not answer; also what an unknown status from a newer hub reads as.
+    #[serde(other)]
+    Offline,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 use crate::executor::Executor;
 use crate::protocol::{
-    CallRequest, ChatEvent, ChatRequest, RegisterRequest, ToolRequest, ToolResponse, WorkspaceInfo,
+    AgentInfo, CallRequest, ChatEvent, ChatRequest, RegisterRequest, ToolRequest, ToolResponse,
+    WorkspaceInfo,
 };
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
@@ -77,6 +78,25 @@ impl HubClient {
         }
         let list = serde_json::from_value(v["workspaces"].clone()).unwrap_or_default();
         Ok(list)
+    }
+
+    /// Agents of the Hermes installation behind the hub. `None` when the hub predates agents and
+    /// modes: it would ignore a read-only mode, so the caller must not offer one.
+    pub async fn list_agents(&self) -> Result<Option<Vec<AgentInfo>>> {
+        let resp = self
+            .auth(self.http.get(format!("{}/agents", self.base_url)))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(anyhow!("agent list HTTP {status}"));
+        }
+        let v: Value = resp.json().await?;
+        Ok(Some(serde_json::from_value(v["agents"].clone())?))
     }
 
     pub async fn register(&self, req: &RegisterRequest) -> Result<WorkspaceInfo> {
@@ -212,10 +232,15 @@ impl HubClient {
     }
 
     /// Title Hermes gave a session, `None` while it has none yet.
-    pub async fn fetch_session_title(&self, id: &str) -> Result<Option<String>> {
+    pub async fn fetch_session_title(
+        &self,
+        id: &str,
+        agent: Option<&str>,
+    ) -> Result<Option<String>> {
         let resp = self
             .auth(self.http.get(format!("{}/session-title", self.base_url)))
             .query(&[("id", id)])
+            .query(&agent.map(|a| [("agent", a)]))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -225,6 +250,26 @@ impl HubClient {
         Ok(v.get("title")
             .and_then(|t| t.as_str())
             .map(|s| s.to_string()))
+    }
+
+    /// Interrupts the round a session has in progress, in Hermes too.
+    pub async fn stop_chat(&self, session_key: &str) -> Result<()> {
+        let resp = self
+            .auth(self.http.post(format!("{}/chat/stop", self.base_url)))
+            .json(&json!({ "session_key": session_key }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(anyhow!("this hub is too old to stop a round"));
+        }
+        if !status.is_success() {
+            let v: Value = resp.json().await.unwrap_or_default();
+            let detail = v["error"].as_str().unwrap_or("no detail");
+            return Err(anyhow!("HTTP {status}: {detail}"));
+        }
+        Ok(())
     }
 
     /// Streams a chat round. The round runs on the hub and its events are logged there, so a
@@ -284,6 +329,11 @@ impl HubClient {
             }
         }
         outcome?;
+        if !st.done {
+            return Err(anyhow!(
+                "the hub closed the stream before the end of the answer"
+            ));
+        }
         Ok(st.session_id)
     }
 }
@@ -317,6 +367,10 @@ where
                 }
                 if let Ok(ev) = serde_json::from_str::<ChatEvent>(data) {
                     st.seen += 1;
+                    // A failed round is over: the hub closes its stream, nothing to resume.
+                    if matches!(ev, ChatEvent::Error { .. }) {
+                        st.done = true;
+                    }
                     if let ChatEvent::Done {
                         session_id: ref sid,
                         ..
@@ -410,7 +464,11 @@ pub async fn run_mount_loop(
         };
         match polled {
             Ok(Some(req)) => {
-                let res = executor.execute(&req.op, &req.args).await;
+                // Unmounting also ends the command in progress.
+                let res = tokio::select! {
+                    _ = stop.changed() => break,
+                    res = executor.execute(&req.op, &req.args) => res,
+                };
                 let tool_resp = match res {
                     Ok(data) => ToolResponse {
                         workspace_id: ws_id.clone(),

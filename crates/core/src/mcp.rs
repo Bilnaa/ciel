@@ -46,7 +46,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "workspace": {"type": "string"},
                     "path": {"type": "string"},
-                    "content": {"type": "string"}
+                    "content": {"type": "string"},
+                    "grant": {"type": "string", "description": "Grant of the current Build turn, as given in the instructions"}
                 },
                 "required": ["workspace", "path", "content"]
             }
@@ -61,7 +62,8 @@ fn tool_definitions() -> Value {
                     "path": {"type": "string"},
                     "old_string": {"type": "string"},
                     "new_string": {"type": "string"},
-                    "replace_all": {"type": "boolean", "default": false}
+                    "replace_all": {"type": "boolean", "default": false},
+                    "grant": {"type": "string", "description": "Grant of the current Build turn, as given in the instructions"}
                 },
                 "required": ["workspace", "path", "old_string", "new_string"]
             }
@@ -88,7 +90,8 @@ fn tool_definitions() -> Value {
                     "workspace": {"type": "string"},
                     "command": {"type": "string"},
                     "cwd": {"type": "string", "default": "."},
-                    "timeout": {"type": "integer", "default": 60}
+                    "timeout": {"type": "integer", "default": 60},
+                    "grant": {"type": "string", "description": "Grant of the current Build turn, as given in the instructions"}
                 },
                 "required": ["workspace", "command"]
             }

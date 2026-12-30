@@ -49,9 +49,11 @@ Every route requires `Authorization: Bearer <token>` except `/health` and `/pair
 | GET | `/agent/poll` | A mount waits for a tool call from Hermes. |
 | POST | `/agent/heartbeat` | A mount says it is alive while a tool call runs; entries silent for 60 s are dropped. |
 | POST | `/agent/reply` | Reply from the remote executor. |
-| POST | `/chat` | Conversation turn to Hermes, SSE stream (`ChatEvent`). `stream: false` for a plain response. |
-| GET | `/sessions` | Hermes `api_server` sessions (id, title, date, message count). |
-| GET | `/session-title?id=<sid>` | A session's title, as named by Hermes. |
+| POST | `/chat` | Conversation turn to Hermes, SSE stream (`ChatEvent`). `stream: false` for a plain response (Build mode only). |
+| POST | `/chat/stop` | Interrupts the round of a session (`session_key`) in Hermes. |
+| GET | `/agents` | Profiles of the Hermes installation, with their description and whether each one can be used. |
+| GET | `/sessions` | Hermes `api_server` sessions (id, title, date, message count). `?agent=<profile>` for another profile. |
+| GET | `/session-title?id=<sid>` | A session's title, as named by Hermes. Takes `agent` too. |
 | GET | `/media?path=<absolute>` | Contents of a `MEDIA:` attachment (absolute path, regular file, under `$HOME` or `/tmp`, 64 MB max). |
 
 ## Requirements
@@ -166,6 +168,9 @@ opens directly on step 2:
    two programs writing the same files is how work gets duplicated or lost. A plain path such
    as `~/dev` or `~/code` is the safe choice.
 
+3. **Choose your agents** — only when the Hermes installation has several profiles: turn on
+   the ones you want in the composer.
+
 Nothing else is needed. A configured installation can run the assistant again from
 **Settings → Connection → Setup assistant**, or by starting the application with
 `ciel-app --onboarding`.
@@ -181,6 +186,43 @@ The assistant is a convenience, not a requirement:
 - the MCP server entry can also be written by hand: `mcp_servers.ciel` with
   `command: ciel` and `args: ["mcp"]`; add `env: { CIEL_URL, CIEL_TOKEN }` only to point it
   at another hub than `config.toml` describes.
+
+## Agents and modes
+
+An agent is a Hermes profile: its own model, instructions, memory and history. The hub reads
+the list from the Hermes installation on every request, so a new profile appears without a
+restart. **Settings → Agents** chooses which ones the composer offers, and says what is missing
+when one cannot be used. For a profile other than the hub's own, that means:
+
+- Hermes serves it (`gateway.multiplex_profiles`) and its `.env` sets `API_SERVER_KEY`;
+- to reach shared folders, it has the MCP server too:
+  `hermes -p <profile> mcp add ciel --command ciel --args mcp`.
+
+A session keeps its agent. Picking another one in a session that has messages opens a new one.
+
+The mode is chosen for each message:
+
+| Mode | Effect |
+| --- | --- |
+| Ask | Answers; changes nothing. |
+| Plan | Replies with a plan; changes nothing. *Carry out this plan* then runs it in Build. |
+| Build | Edits files and runs commands. |
+
+During an Ask or Plan round the hub refuses every write, patch and command on shared folders,
+except from a Build round running at the same time. The lock lasts until Hermes reports the run
+as over; the Stop button interrupts the run in Hermes too. Its limits:
+
+- It covers shared folders only. For the tools Hermes runs on its own machine, the mode is an
+  instruction to the agent, not a barrier.
+- The agent is told not to delegate in Ask and Plan. A background subagent it starts anyway can
+  outlive the round, and the lock with it.
+- A command already running when the round starts goes on.
+- If Hermes refuses the agent's key for a minute during a round, the hub can no longer follow the
+  run and releases the lock.
+- The lock lives in the hub's memory: restarting the hub during a round ends it.
+
+Profiles are listed only when `hermes_url` points at the hub's own machine: their keys are never
+sent to another one.
 
 ## Workspaces
 
