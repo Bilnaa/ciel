@@ -300,6 +300,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hostname",
+ "reqwest",
  "serde_json",
  "tokio",
 ]

@@ -91,7 +91,37 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
         let raw = toml::to_string_pretty(self)?;
-        std::fs::write(&path, raw)?;
+        write_private(&path, &raw)?;
         Ok(path)
     }
+}
+
+/// Writes a file that may hold a secret (`config.toml` carries the hub token, `pairing.json`
+/// the pairing code). On Unix the file is created owner-only from the start, so there is no
+/// window in which another user could read it; an existing file is truncated and re-permissioned
+/// because truncation keeps its old mode.
+pub fn write_private(path: &std::path::Path, body: &str) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    file.write_all(body.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to restrict {}", path.display()))?;
+    }
+    Ok(())
 }

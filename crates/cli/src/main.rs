@@ -1,3 +1,5 @@
+mod init;
+
 use anyhow::Result;
 use ciel_core::{
     client::{run_mount_loop, HubClient},
@@ -67,6 +69,30 @@ enum Commands {
     },
     /// List mounted workspaces on the hub
     Workspaces,
+    /// First-run setup on the machine running Hermes: config, pairing code, service, MCP
+    Init {
+        /// Hermes profile name (defaults to the only one, or asks)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Address the hub listens on (127.0.0.1 = this machine only, 0.0.0.0 = all)
+        #[arg(long)]
+        host: Option<String>,
+        /// Hub port
+        #[arg(long)]
+        port: Option<u16>,
+        /// Do not install the per-user service
+        #[arg(long)]
+        no_service: bool,
+        /// Do not register the MCP server in Hermes
+        #[arg(long)]
+        no_mcp: bool,
+        /// Accept every default without asking (non-interactive)
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Mint a fresh pairing code
+        #[arg(long)]
+        rotate_pair: bool,
+    },
     /// Show or update configuration
     Config {
         #[arg(long)]
@@ -114,6 +140,26 @@ async fn main() -> Result<()> {
             let client = HubClient::new(cfg.server_url, cfg.token);
             let list = client.list_workspaces().await?;
             println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        Commands::Init {
+            profile,
+            host,
+            port,
+            no_service,
+            no_mcp,
+            yes,
+            rotate_pair,
+        } => {
+            init::run(init::InitArgs {
+                profile,
+                host,
+                port,
+                no_service,
+                no_mcp,
+                yes,
+                rotate_pair,
+            })
+            .await?;
         }
         Commands::Config {
             set_server,

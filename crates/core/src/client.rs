@@ -45,12 +45,36 @@ impl HubClient {
         Ok(resp.json().await?)
     }
 
+    /// Exchanges a pairing code for the hub token (first-run onboarding).
+    pub async fn pair(&self, code: &str) -> Result<String> {
+        let resp = self
+            .http
+            .post(format!("{}/pair", self.base_url))
+            .json(&json!({ "code": code }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() || v["ok"].as_bool() != Some(true) {
+            let reason = v["error"].as_str().unwrap_or("pairing_failed");
+            return Err(anyhow!("{reason}"));
+        }
+        Ok(v["token"].as_str().unwrap_or_default().to_string())
+    }
+
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         let resp = self
             .auth(self.http.get(format!("{}/workspaces", self.base_url)))
             .send()
             .await?;
+        let status = resp.status();
         let v: Value = resp.json().await?;
+        if !status.is_success() || v["ok"].as_bool() == Some(false) {
+            return Err(anyhow!(
+                "{}",
+                v["error"].as_str().unwrap_or("workspace list refused")
+            ));
+        }
         let list = serde_json::from_value(v["workspaces"].clone()).unwrap_or_default();
         Ok(list)
     }

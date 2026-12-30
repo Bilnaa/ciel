@@ -11,7 +11,7 @@ The repository is a Rust workspace of four crates:
 | Crate | Role |
 | --- | --- |
 | `crates/core` (`ciel-core`) | Shared protocol, confined local executor, HTTP/SSE hub (Axum), HTTP/SSE client, stdio MCP server. |
-| `crates/cli` (`ciel`) | A single binary: `serve`, `mcp`, `connect`, `workspaces`, `config`. |
+| `crates/cli` (`ciel`) | A single binary: `init`, `serve`, `mcp`, `connect`, `workspaces`, `config`. |
 | `crates/app` (`ciel-app`) | Desktop application: interface, streaming chat, attachments, interactive terminal. Built on Rune and on OpenCode's components (`rune_kit`, `rune_theme_opencode`). |
 | `crates/terminal` (`ciel-terminal`) | VT terminal core (`libghostty-vt` v1.4.0, commit `83fb95624b`) and screen rendering, taken from OpenCode's terminal package. |
 
@@ -35,11 +35,12 @@ machine Hermes (WSL, server…)                Mac / PC
 
 ### Hub routes
 
-Every route requires `Authorization: Bearer <token>` except `/health`.
+Every route requires `Authorization: Bearer <token>` except `/health` and `/pair`.
 
 | Method | Route | Effect |
 | --- | --- | --- |
 | GET | `/health` | Hub status. |
+| POST | `/pair` | Exchanges the pairing code printed by `ciel init` (`{"code": "XXXX-XXXX"}`) for the hub token. Unlike the other routes, it is open without a token: it is the only door a fresh client may knock on. Eight wrong attempts in a minute get a `429`, and the route answers `404` when no `pairing.json` exists. |
 | GET | `/workspaces` | Mounted folders. |
 | PUT | `/workspaces/{id}/name` | Rename a workspace (its label, stored on the hub; the workspace id never changes). |
 | PUT | `/workspaces/{id}/folders` | Folder linked to a workspace besides its root. The mount's executor picks it up on its next heartbeat and lets the agent read, write and run there by absolute path. |
@@ -64,7 +65,7 @@ Every route requires `Authorization: Bearer <token>` except `/health`.
 Prebuilt files are attached to each [release](https://github.com/Bilnaa/ciel/releases). They are built on GitHub-hosted runners by [`.github/workflows/release.yml`](.github/workflows/release.yml) (ubuntu-24.04, macos-15) on every `v*` tag: each artifact carries a build provenance attestation from `actions/attest`, and the release is published as an immutable release, so GitHub also signs a release attestation and the tag and assets can no longer be changed.
 
 - `Ciel-<version>-macos-arm64.zip` — the application bundle (`Ciel.app`). Signed ad hoc, not notarised: on another Mac, right-click it and choose **Open** on first launch, or run `xattr -dr com.apple.quarantine "Ciel.app"`.
-- `ciel-<version>-macos-arm64` and `ciel-<version>-linux-x86_64` — the CLI (`serve`, `mcp`, `connect`, `config`).
+- `ciel-<version>-macos-arm64` and `ciel-<version>-linux-x86_64` — the CLI (`init`, `serve`, `mcp`, `connect`, `config`).
 - `SHA256SUMS` — checksums of the three files above, for convenience.
 
 Verify a download with the GitHub CLI:
@@ -89,7 +90,8 @@ scripts/build_macos_app.sh --install  # ... and copy it to /Applications, then o
 
 ## Configuration
 
-File: `~/.config/ciel/config.toml` (or `$XDG_CONFIG_HOME/ciel/config.toml`).
+File: `~/.config/ciel/config.toml` (or `$XDG_CONFIG_HOME/ciel/config.toml`), written
+owner-only (`0600`) since it holds the hub token.
 
 | Key | Environment variable | Default | Role |
 | --- | --- | --- | --- |
@@ -101,35 +103,75 @@ File: `~/.config/ciel/config.toml` (or `$XDG_CONFIG_HOME/ciel/config.toml`).
 
 Environment variables override the file.
 
-## Running
+## Running: the guided setup
 
-1. The hub, next to Hermes:
+Two steps, one per machine. Nothing has to be typed into YAML by hand.
 
-   ```sh
-   HERMES_API_KEY=... CIEL_TOKEN=... HERMES_STATE_DB=~/.hermes/profiles/<profile>/state.db \
-     ciel serve --host 127.0.0.1 --port 7790
-   ```
+### 1. On the machine that runs Hermes: `ciel init`
 
-2. The MCP server in Hermes' configuration:
+```sh
+ciel init
+```
 
-   ```yaml
-   mcp_servers:
-     ciel:
-       command: ciel
-       args: ["mcp"]
-       env:
-         CIEL_URL: "http://127.0.0.1:7790"
-         CIEL_TOKEN: "..."
-   ```
+The assistant finds the Hermes installation (`~/.hermes`, or `profiles/<name>`), reads the
+API server key and the profile's `state.db` from it, writes `~/.config/ciel/config.toml`
+(owner-only), mints the hub token and a pairing code (`~/.config/ciel/pairing.json`), then
+offers to:
 
-3. On the client machine, mount a folder and talk:
+- install the hub as a per-user service (systemd `--user` on Linux, LaunchAgent on macOS) on
+  the address you choose (`127.0.0.1` for this machine only, `0.0.0.0` to let Tailscale or
+  the LAN reach it);
+- register the MCP server in Hermes through its own CLI, `hermes mcp add ciel --command ciel
+  --args mcp`, in the profile you chose — Hermes validates the connection and writes its
+  configuration itself. Nothing is passed with `--env`: `ciel mcp` reads the hub address and
+  token from `config.toml`, so the token stays out of the command line. The option is only
+  offered once the hub answers, since Hermes checks the connection before registering.
 
-   ```sh
-   ciel config --set-server http://<host>:7790 --set-token <token>
-   ciel connect .
-   ```
+It ends with the two values the client needs:
 
-   Or open the application, enter the hub address and token in **Settings**, and start chatting.
+```
+  Hub address  http://100.64.0.1:7790
+  Pairing code ABCD-EFGH
+```
+
+Options: `--profile <name>`, `--host`, `--port`, `--rotate-pair`, `--no-service`,
+`--no-mcp`, `--yes`.
+
+The pairing code is a door, not the key: the client sends it to `POST /pair` and receives the
+hub token, so it can be typed on a new device and never read out of a config file. Wrong
+codes are rate limited (8 per minute), and `ciel init --rotate-pair` replaces it.
+
+### 2. On the Mac or PC: open Ciel
+
+On first launch the application opens on the setup assistant instead of the chat, when
+there is no token in the configuration or when the assistant has not been completed once.
+When `ciel init` ran on this same machine, the token is already there and the assistant
+opens directly on step 2:
+
+1. **Connect to your hub** — enter the hub address and the pairing code (or the token
+   itself). *Connect* tests the hub (`/health`), exchanges the code (`/pair`), checks the
+   token on an authenticated route, and only then writes the configuration.
+2. **Share a folder with Hermes** — pick a folder on this machine; it is mounted through the
+   hub and a first chat opens in it. *Skip for now* leaves the chat without a workspace. On
+   macOS the assistant warns against folders synced with iCloud Drive (Desktop, Documents):
+   two programs writing the same files is how work gets duplicated or lost. A plain path such
+   as `~/dev` or `~/code` is the safe choice.
+
+Nothing else is needed. A configured installation can run the assistant again from
+**Settings → Connection → Setup assistant**, or by starting the application with
+`ciel-app --onboarding`.
+
+### Manual paths
+
+The assistant is a convenience, not a requirement:
+
+- hub by hand: `ciel serve --host 127.0.0.1 --port 7790` (the token lives in
+  `~/.config/ciel/config.toml`);
+- a client machine without the application: `ciel config --set-server http://<host>:7790
+  --set-token <token>` then `ciel connect .`;
+- the MCP server entry can also be written by hand: `mcp_servers.ciel` with
+  `command: ciel` and `args: ["mcp"]`; add `env: { CIEL_URL, CIEL_TOKEN }` only to point it
+  at another hub than `config.toml` describes.
 
 ## Workspaces
 
