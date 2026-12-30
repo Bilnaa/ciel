@@ -63,6 +63,8 @@ Every route requires `Authorization: Bearer <token>` except `/health`.
 
 Prebuilt files are attached to each [release](https://github.com/Bilnaa/hermes-desk/releases):
 
+The files are built and attached by [`.github/workflows/release.yml`](.github/workflows/release.yml) on GitHub-hosted runners (ubuntu-24.04, macos-15) for every `v*` tag; `gh workflow run release.yml -f tag=v1.0.0` rebuilds and replaces them.
+
 - `Hermes-Desk-<version>-macos-arm64.zip` — the application bundle (`Hermes Desk.app`). Signed ad hoc, not notarised: on another Mac, right-click it and choose **Open** on first launch, or run `xattr -dr com.apple.quarantine "Hermes Desk.app"`.
 - `hermes-desk-<version>-macos-arm64` and `hermes-desk-<version>-linux-x86_64` — the CLI (`serve`, `mcp`, `connect`, `config`).
 - `SHA256SUMS` — checksums of the three files above.
