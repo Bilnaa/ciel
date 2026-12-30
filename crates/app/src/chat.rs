@@ -2,6 +2,7 @@
 
 use crate::activity::{activity_clauses, render_tool_step};
 use crate::agents::{AGENT_PICKER, MODE_PICKER};
+use crate::approvals::approval_card;
 use crate::model::{split_media, MediaState};
 use crate::opencode_style;
 use crate::state::State;
@@ -269,7 +270,11 @@ pub(crate) fn chat_page(s: &State, look: &Look) -> El {
                 .center_y()
                 .child(shimmer_text(
                     "working-shimmer",
-                    &round.status,
+                    if round.approvals.is_empty() {
+                        &round.status
+                    } else {
+                        "Waiting for your approval"
+                    },
                     LABEL_SM,
                     muted,
                     fg,
@@ -533,6 +538,7 @@ pub(crate) fn chat_page(s: &State, look: &Look) -> El {
                 .pb(14.0)
                 .pt(6.0)
                 .gap(8.0)
+                .children(s.round_here().and_then(|r| approval_card(r, look)))
                 .children(s.plan_ready().then(|| {
                     el().key("run-plan")
                         .role("button")

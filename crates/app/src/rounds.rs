@@ -2,7 +2,7 @@
 
 use crate::activity::tool_running_label;
 use crate::model::{
-    now_ts, split_media, MediaState, Message, QueuedPrompt, Round, ToolStep, UiEvent,
+    now_ts, split_media, Approval, MediaState, Message, QueuedPrompt, Round, ToolStep, UiEvent,
 };
 use crate::state::State;
 use ciel_core::client::HubClient;
@@ -25,6 +25,13 @@ impl State {
     /// Whether a round is running in this session.
     pub(crate) fn is_busy(&self, session: &str) -> bool {
         self.rounds.iter().any(|r| r.session == session)
+    }
+
+    /// Whether the agent of this session waits for the user's word.
+    pub(crate) fn awaits_approval(&self, session: &str) -> bool {
+        self.rounds
+            .iter()
+            .any(|r| r.session == session && !r.approvals.is_empty())
     }
 
     pub(crate) fn busy_sessions(&self) -> HashSet<String> {
@@ -268,6 +275,7 @@ impl State {
             abort: Some(handle.abort_handle()),
             started: std::time::Instant::now(),
             status: "Thinking".to_string(),
+            approvals: Vec::new(),
         });
     }
 
@@ -279,6 +287,29 @@ impl State {
         if let ChatEvent::Error { error } = ev {
             self.round_over(id, Err(error));
             return;
+        }
+        match ev {
+            ChatEvent::Approval {
+                id,
+                command,
+                description,
+                choices,
+            } => {
+                self.rounds[at].approvals.push(Approval {
+                    id,
+                    command,
+                    description,
+                    choices,
+                    sending: false,
+                    error: None,
+                });
+                return;
+            }
+            ChatEvent::ApprovalOver { id } => {
+                self.rounds[at].approvals.retain(|a| a.id != id);
+                return;
+            }
+            _ => {}
         }
         let key = self.rounds[at].session.clone();
         let status = match &ev {
@@ -347,8 +378,37 @@ impl State {
                 last.input_tokens = input_tokens;
                 last.output_tokens = output_tokens;
             }
-            ChatEvent::Error { .. } | ChatEvent::Reconnecting { .. } => {}
+            ChatEvent::Error { .. }
+            | ChatEvent::Reconnecting { .. }
+            | ChatEvent::Approval { .. }
+            | ChatEvent::ApprovalOver { .. } => {}
         }
+    }
+
+    /// Answers a request of the open session.
+    pub(crate) fn answer_approval(&mut self, id: &str, choice: &str) {
+        let key = self.current_session().key.clone();
+        let Some(round) = self.rounds.iter_mut().find(|r| r.session == key) else {
+            return;
+        };
+        let Some(a) = round.approvals.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        if a.sending {
+            return;
+        }
+        a.sending = true;
+        a.error = None;
+        let (round_id, client) = (round.id, round.client.clone());
+        let (id, choice) = (id.to_string(), choice.to_string());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let res = client.answer_approval(&key, &id, &choice).await;
+            let res = res.map(|_| ()).map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::ApprovalSent(round_id, id, res));
+            wake(&waker);
+        });
     }
 
     /// Ends a round, then sends what its session has queued.

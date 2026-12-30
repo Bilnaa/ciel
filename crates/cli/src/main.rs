@@ -277,6 +277,10 @@ async fn main() -> Result<()> {
                             eprintln!("\n[tool] {tool} {preview}");
                         }
                         ChatEvent::ToolComplete { .. } | ChatEvent::Reasoning { .. } => {}
+                        ChatEvent::Approval { command, .. } => {
+                            eprintln!("\n[approval needed, answer in the Ciel app] {command}");
+                        }
+                        ChatEvent::ApprovalOver { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
                         ChatEvent::Reconnecting { attempt, max } => {
@@ -324,6 +328,10 @@ async fn main() -> Result<()> {
                             eprintln!("\n[tool] {tool} {preview}");
                         }
                         ChatEvent::ToolComplete { .. } | ChatEvent::Reasoning { .. } => {}
+                        ChatEvent::Approval { command, .. } => {
+                            eprintln!("\n[approval needed, answer in the Ciel app] {command}");
+                        }
+                        ChatEvent::ApprovalOver { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
                         ChatEvent::Reconnecting { attempt, max } => {

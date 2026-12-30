@@ -106,6 +106,8 @@ struct ChatRun {
     /// Session key the client sent, which `POST /chat/stop` names.
     session_key: String,
     stop: std::sync::Mutex<StopState>,
+    /// Approvals Hermes is waiting for: id, and the `execution_generation` it wants back.
+    approvals: std::sync::Mutex<Vec<(String, Option<u64>)>>,
 }
 
 /// Stopping a round, including one Hermes has not given a run id yet.
@@ -129,6 +131,7 @@ impl ChatRun {
             finished_at: std::sync::Mutex::new(None),
             session_key: session_key.to_string(),
             stop: std::sync::Mutex::default(),
+            approvals: std::sync::Mutex::default(),
         })
     }
 
@@ -138,6 +141,16 @@ impl ChatRun {
             events.push(text);
         }
         let _ = self.seq.send(events.len() as u64);
+    }
+
+    /// Tells the application a request is over, once.
+    fn approval_over(&self, id: &str) {
+        let mut waiting = self.approvals.lock().unwrap();
+        let before = waiting.len();
+        waiting.retain(|(w, _)| w != id);
+        if waiting.len() < before {
+            self.push(&ChatEvent::ApprovalOver { id: id.to_string() });
+        }
     }
 
     fn finish(&self) {
@@ -203,6 +216,47 @@ impl Drop for FinishOnDrop {
     fn drop(&mut self) {
         self.0.finish();
     }
+}
+
+/// Hermes calls it `prompt_id`; before sessions had an authority it was `request_id`.
+fn approval_id(v: &Value) -> Option<&str> {
+    let id = v["prompt_id"].as_str().or(v["request_id"].as_str());
+    id.filter(|id| !id.is_empty())
+}
+
+/// Reads an approval request. One without an id is left out: the answer could reach another
+/// command.
+fn approval_event(log: &Arc<ChatRun>, v: &Value) -> Option<ChatEvent> {
+    let id = approval_id(v)?;
+    let choices: Vec<String> = v["choices"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| c.as_str().map(String::from))
+        .collect();
+    let generation = v["execution_generation"].as_u64();
+    log.approvals
+        .lock()
+        .unwrap()
+        .push((id.to_string(), generation));
+    // Hermes gives up after a while without saying so in the stream.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let left = v["deadline_at"].as_f64().map_or(300.0, |at| at - now);
+    let wait = Duration::from_secs_f64(left.clamp(0.0, 86_400.0));
+    let (weak, timed) = (Arc::downgrade(log), id.to_string());
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        if let Some(log) = weak.upgrade() {
+            log.approval_over(&timed);
+        }
+    });
+    Some(ChatEvent::Approval {
+        id: id.to_string(),
+        command: v["command"].as_str().unwrap_or("").to_string(),
+        description: v["description"].as_str().unwrap_or("").to_string(),
+        choices,
+    })
 }
 
 /// Asks Hermes to interrupt a run. A run it no longer knows counts as stopped.
@@ -464,6 +518,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/chat", post(chat_endpoint))
         .route("/chat/run/{run_id}", get(chat_run))
         .route("/chat/stop", post(chat_stop))
+        .route("/chat/approval", post(chat_approval))
         .route("/agents", get(list_agents))
         .route("/sessions", get(list_sessions))
         .route("/session-title", get(session_title))
@@ -1342,6 +1397,13 @@ async fn chat_endpoint(
                                 })
                             }
                         }
+                        "approval.request" => approval_event(&log, &v),
+                        "approval.responded" | "approval.settled" => {
+                            if let Some(id) = approval_id(&v) {
+                                log.approval_over(id);
+                            }
+                            None
+                        }
                         "run.cancelled" | "run.interrupted" => {
                             cut = Some("the round was stopped");
                             None
@@ -1471,6 +1533,71 @@ async fn chat_stop(
             .into_response();
     }
     Json(json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ApprovalReq {
+    session_key: String,
+    id: String,
+    choice: String,
+}
+
+/// Passes the user's answer on to the run that asked. 409: the request is already over.
+async fn chat_approval(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<ApprovalReq>,
+) -> Response {
+    let fail = |status: StatusCode, error: String| {
+        (status, Json(json!({"ok": false, "error": error}))).into_response()
+    };
+    if !state.check_auth(&headers) {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+    }
+    let waiting = |r: &ChatRun| {
+        let approvals = r.approvals.lock().unwrap();
+        approvals.iter().find(|(id, _)| *id == req.id).cloned()
+    };
+    let asked = {
+        let chats = state.chats.lock().await;
+        chats
+            .values()
+            .filter(|r| r.session_key == req.session_key)
+            .find_map(|r| waiting(r).map(|(_, generation)| (r.clone(), generation)))
+    };
+    let target = asked.and_then(|(run, generation)| {
+        let going = run.stop.lock().unwrap().run.clone();
+        going.map(|(route, id)| (run, generation, route, id))
+    });
+    let Some((run, generation, route, run_id)) = target else {
+        return fail(StatusCode::CONFLICT, "this request is over".to_string());
+    };
+    // Hermes refuses a body with fields it does not expect.
+    let mut answer = json!({"choice": req.choice, "request_id": req.id});
+    if let Some(generation) = generation {
+        answer["execution_generation"] = json!(generation);
+    }
+    let sent = state
+        .http
+        .post(format!("{}/v1/runs/{run_id}/approval", route.base))
+        .bearer_auth(&route.key)
+        .json(&answer)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    match sent.map(|r| r.status()) {
+        Ok(s) if s.is_success() => {
+            run.approval_over(&req.id);
+            Json(json!({"ok": true})).into_response()
+        }
+        // The run or the request is gone.
+        Ok(StatusCode::NOT_FOUND | StatusCode::CONFLICT) => {
+            run.approval_over(&req.id);
+            fail(StatusCode::CONFLICT, "this request is over".to_string())
+        }
+        Ok(s) => fail(StatusCode::BAD_GATEWAY, format!("Hermes HTTP {s}")),
+        Err(e) => fail(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
