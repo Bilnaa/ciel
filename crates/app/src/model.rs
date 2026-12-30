@@ -1,9 +1,9 @@
 //! Plain data the application keeps, saves and passes around.
 
 use crate::workspaces::RepoRow;
-use ciel_core::protocol::{AgentInfo, ChatMode, WorkspaceInfo};
+use ciel_core::client::HubClient;
+use ciel_core::protocol::{AgentInfo, ChatEvent, ChatMode, WorkspaceInfo};
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 /// OpenCode `features/settings` pages exposed by Ciel (real settings only).
@@ -203,36 +203,14 @@ pub(crate) enum UiEvent {
     Mounted(Result<WorkspaceInfo, String>),
     /// `None` = the hub predates agents and modes.
     /// An event of a chat round, with the number of the round.
-    Round(u64, Box<UiEvent>),
+    Round(u64, ChatEvent),
+    /// A round ended: the Hermes session it ran in, or why it failed.
+    RoundOver(u64, Result<Option<String>, String>),
     /// Session and message of a round that could not be stopped, and why.
     StopFailed(String, usize, String),
     Agents {
         hub: String,
         res: Result<Option<Vec<AgentInfo>>, String>,
-    },
-    ChatDelta(String),
-    ToolStart {
-        call_id: Option<String>,
-        tool: String,
-        preview: String,
-    },
-    ToolComplete {
-        call_id: Option<String>,
-        tool: String,
-        duration: f64,
-        error: bool,
-        preview: String,
-    },
-    Reasoning(String),
-    ChatDone {
-        session_id: Option<String>,
-        input_tokens: u64,
-        output_tokens: u64,
-    },
-    ChatError(String),
-    ChatReconnecting {
-        attempt: u32,
-        max: u32,
     },
     /// Onboarding: `POST /pair` + authenticated check; carries (hub url, token).
     Paired(Result<(String, String), String>),
@@ -268,7 +246,7 @@ impl Message {
     }
 }
 
-/// A prompt written while another round was running, with everything it was written for.
+/// A prompt written while its session was busy, with everything it was written for.
 pub(crate) struct QueuedPrompt {
     pub(crate) session: String,
     pub(crate) workspace: Option<String>,
@@ -277,19 +255,17 @@ pub(crate) struct QueuedPrompt {
     pub(crate) mode: ChatMode,
 }
 
-/// Sends the events of one chat round, marked with its number.
-pub(crate) struct RoundTx {
-    pub(crate) round: u64,
-    pub(crate) tx: Sender<UiEvent>,
-}
-
-impl RoundTx {
-    /// False once the window is gone.
-    pub(crate) fn send(&self, ev: UiEvent) -> bool {
-        self.tx
-            .send(UiEvent::Round(self.round, Box::new(ev)))
-            .is_ok()
-    }
+/// A chat round in progress. Each session has at most one.
+pub(crate) struct Round {
+    /// Events still in the channel from a round that is over match no id and are dropped.
+    pub(crate) id: u64,
+    pub(crate) session: String,
+    /// Hub the round was sent to: Settings may name another one since.
+    pub(crate) client: HubClient,
+    pub(crate) abort: Option<tokio::task::AbortHandle>,
+    pub(crate) started: std::time::Instant,
+    /// What the agent is doing, shown under the answer.
+    pub(crate) status: String,
 }
 
 pub(crate) fn new_session_record(workspace_id: Option<String>) -> SessionRecord {

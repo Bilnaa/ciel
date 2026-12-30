@@ -4,7 +4,7 @@ use crate::model::{now_ts, relative_age, ContextMenuTarget, Tab};
 use crate::sessions::UNDO_WINDOW_S;
 use crate::state::State;
 use crate::style::{Look, BADGE, LABEL, LABEL_SM, SIDEBAR_W};
-use crate::widgets::{action_row, workspace_badge, CLOCK};
+use crate::widgets::{action_row, shimmer_text, workspace_badge, CLOCK};
 use rune::{col, el, icon, row, text, Color, Cursor, El, PointerPress, ScrollSpec, Tx};
 use rune_theme_opencode::icons as ic;
 
@@ -133,7 +133,7 @@ pub(crate) fn sidebar(s: &State, look: &Look) -> El {
         }
         let selected = idx == s.active_session && s.tab == Tab::Chat;
         let is_multi = s.selected_sessions.contains(&idx);
-        let busy = s.streaming_idx() == Some(idx);
+        let busy = s.is_busy(&s.sessions[idx].key);
         let hovered = s.hovered_session == Some(idx) && !busy;
         let (key, title, updated_at, ws_id) = {
             let sess = &s.sessions[idx];
@@ -238,6 +238,14 @@ pub(crate) fn sidebar(s: &State, look: &Look) -> El {
                         })
                         .child(icon(&CLOCK, 14.0).color(muted)),
                 );
+        } else if busy {
+            item = item.child(shimmer_text(
+                &format!("sess-working-{key}"),
+                "Working",
+                BADGE,
+                muted,
+                fg,
+            ));
         } else {
             item = item.child(text(age).font(BADGE).color(muted));
         }
