@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn env_file_parsing_handles_quotes_and_export() {
-        let dir = std::env::temp_dir().join(format!("ciel-init-{}", uuid_like()));
+        let dir = std::env::temp_dir().join(format!("ciel-init-env-{}", uuid_like()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".env");
         std::fs::write(
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn settings_fall_back_to_the_default_port_and_skip_missing_db() {
-        let dir = std::env::temp_dir().join(format!("ciel-init-{}", uuid_like()));
+        let dir = std::env::temp_dir().join(format!("ciel-init-b-{}", uuid_like()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = HermesProfile {
             name: "default".to_string(),
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn discover_targets_finds_root_and_profiles_sorted() {
-        let home = std::env::temp_dir().join(format!("ciel-init-{}", uuid_like()));
+        let home = std::env::temp_dir().join(format!("ciel-init-c-{}", uuid_like()));
         std::fs::create_dir_all(home.join("profiles").join("b")).unwrap();
         std::fs::create_dir_all(home.join("profiles").join("a")).unwrap();
         std::fs::write(home.join("config.yaml"), "").unwrap();
