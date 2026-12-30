@@ -8,7 +8,7 @@ a client machine:
 - the hub (`ciel serve`) listens on a loopback address by default and requires a bearer
   token on every route except `/health` and `POST /pair`;
 - `POST /pair` trades the short code in `<state dir>/pairing.json` for the hub token. It
-  refuses more than 8 wrong codes per minute per client and answers `404` when no pairing file
+  refuses further attempts after 8 wrong codes per minute, all clients combined, and answers `404` when no pairing file
   exists, so a hub that was never paired has nothing to guess. `ciel init --rotate-pair`
   replaces the file and takes effect immediately. Treat the code like the token: anyone who can
   reach the hub and knows it gets a token;
