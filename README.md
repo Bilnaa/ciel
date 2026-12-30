@@ -217,6 +217,8 @@ as over; the Stop button interrupts the run in Hermes too. Its limits:
 - The agent is told not to delegate in Ask and Plan. A background subagent it starts anyway can
   outlive the round, and the lock with it.
 - A command already running when the round starts goes on.
+- If Hermes refuses the agent's key for a minute during a round, the hub can no longer follow the
+  run and releases the lock.
 - The lock lives in the hub's memory: restarting the hub during a round ends it.
 
 Profiles are listed only when `hermes_url` points at the hub's own machine: their keys are never

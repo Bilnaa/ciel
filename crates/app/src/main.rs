@@ -362,8 +362,8 @@ enum UiEvent {
     /// `None` = the hub predates agents and modes.
     /// An event of a chat round, with the number of the round.
     Round(u64, Box<UiEvent>),
-    /// Session whose round could not be stopped, and why.
-    StopFailed(String, String),
+    /// Session and message of a round that could not be stopped, and why.
+    StopFailed(String, usize, String),
     Agents {
         hub: String,
         res: Result<Option<Vec<AgentInfo>>, String>,
@@ -1070,6 +1070,15 @@ enum ObField {
     Folder,
 }
 
+impl Message {
+    fn append_error(&mut self, err: &str) {
+        if !self.content.is_empty() {
+            self.content.push_str("\n\n");
+        }
+        self.content.push_str(&format!("[error] {err}"));
+    }
+}
+
 /// A prompt written while another round was running, with everything it was written for.
 struct QueuedPrompt {
     session: String,
@@ -1629,7 +1638,9 @@ impl State {
         if self.current_agent_name() == id {
             return;
         }
-        if !self.current_session().messages.is_empty() {
+        // A queued prompt counts: it was written for the current agent.
+        let sess = self.current_session();
+        if !sess.messages.is_empty() || self.prompt_queue.iter().any(|q| q.session == sess.key) {
             self.create_session();
         }
         self.current_session_mut().agent = Some(id.to_string());
@@ -2904,6 +2915,7 @@ impl State {
         if let Some(handle) = self.stream_abort.take() {
             handle.abort();
         }
+        let message = self.stream_message().map_or(0, |m| m.id);
         if let Some(key) = self.stream_key.take() {
             self.prompt_queue.retain(|q| q.session != key);
             if let Some(client) = self.stream_client.take() {
@@ -2911,7 +2923,7 @@ impl State {
                 let waker = self.waker.clone();
                 self.rt.spawn(async move {
                     if let Err(e) = client.stop_chat(&key).await {
-                        let _ = tx.send(UiEvent::StopFailed(key, e.to_string()));
+                        let _ = tx.send(UiEvent::StopFailed(key, message, e.to_string()));
                         if let Ok(g) = waker.lock() {
                             if let Some(w) = g.as_ref() {
                                 w();
@@ -2942,8 +2954,14 @@ impl State {
         let Some(idx) = self.sessions.iter().position(|s| s.key == session) else {
             return;
         };
-        let (session_key, session_id) = {
+        let (session_key, session_id, agent) = {
             let sess = &mut self.sessions[idx];
+            // The history belongs to the agent that wrote it.
+            let agent = if sess.messages.is_empty() {
+                agent
+            } else {
+                sess.agent.clone()
+            };
             sess.agent = agent.clone();
             if sess.messages.is_empty() {
                 sess.title = prompt.chars().take(34).collect();
@@ -2967,7 +2985,7 @@ impl State {
             sess.messages.push(message(next_id, "You", prompt.clone()));
             sess.messages
                 .push(message(next_id + 1, "Hermes", String::new()));
-            (sess.key.clone(), sess.session_id.clone())
+            (sess.key.clone(), sess.session_id.clone(), agent)
         };
         if let Some(why) = self.mode_refusal(mode) {
             self.push_error(session_key, &why);
@@ -3098,6 +3116,25 @@ impl State {
         self.stream_abort = Some(handle.abort_handle());
     }
 
+    /// Reports a stop that failed in the answer it was about: a newer one may be under way.
+    fn stop_failed(&mut self, key: String, message: usize, err: &str) {
+        let sess = self.sessions.iter_mut().find(|s| s.key == key);
+        let closed = sess.is_none();
+        if let Some(m) = sess.and_then(|s| s.messages.iter_mut().find(|m| m.id == message)) {
+            m.append_error(err);
+        }
+        if !self.streaming {
+            self.status = format!("Error: {err}");
+            // Its session was closed: say it in the open one.
+            self.error_session = Some(if closed {
+                self.current_session().key.clone()
+            } else {
+                key
+            });
+        }
+        self.persist();
+    }
+
     /// Ends a session's last answer on an error, shown in that session only.
     fn push_error(&mut self, key: String, err: &str) {
         let last = self
@@ -3106,10 +3143,7 @@ impl State {
             .find(|s| s.key == key)
             .and_then(|s| s.messages.last_mut());
         if let Some(last) = last {
-            if !last.content.is_empty() {
-                last.content.push_str("\n\n");
-            }
-            last.content.push_str(&format!("[error] {err}"));
+            last.append_error(err);
         }
         self.status = format!("Error: {err}");
         self.error_session = Some(key);
@@ -3242,11 +3276,10 @@ impl State {
             };
             match ev {
                 UiEvent::Round(..) => {}
-                UiEvent::StopFailed(key, e) => {
-                    self.push_error(
-                        key,
-                        &format!("the agent may still be working, it could not be stopped: {e}"),
-                    );
+                UiEvent::StopFailed(key, message, e) => {
+                    let err =
+                        format!("the agent may still be working, it could not be stopped: {e}");
+                    self.stop_failed(key, message, &err);
                 }
                 UiEvent::Workspaces(Ok(list)) => {
                     // Union: the hub knows live registrations, we also keep ours so a hub
@@ -3298,6 +3331,20 @@ impl State {
                                 self.agents.clear();
                             }
                             self.agents_error = e;
+                            // The prompt that was waiting for this answer says why it stays
+                            // unanswered, and lets the others go.
+                            let stuck = !self.streaming
+                                && self.modes_supported().is_none()
+                                && self
+                                    .prompt_queue
+                                    .front()
+                                    .is_some_and(|q| q.mode.read_only());
+                            if stuck {
+                                if let Some(q) = self.prompt_queue.pop_front() {
+                                    self.dispatch_prompt(q);
+                                }
+                                self.drain_queue();
+                            }
                         }
                     }
                 }
@@ -9276,7 +9323,53 @@ mod agent_tests {
         s.send_prompt();
         s.last_agent = Some("default".to_string());
         assert_eq!(s.prompt_queue[0].agent.as_deref(), Some("coder"));
+        // Changing agent then opens another session instead of mixing two in this one.
+        let count = s.sessions.len();
+        s.select_agent("default");
+        assert_eq!(s.sessions.len(), count + 1);
+        let queued = s.sessions.iter().find(|x| x.key == "b").unwrap();
+        assert_eq!(queued.agent.as_deref(), Some("coder"));
+        s.sessions.remove(0);
+        s.active_session = 0;
         s.prompt_queue.clear();
+
+        // A failed stop is written in the answer it was about, not in the newer one.
+        s.streaming = true;
+        let mut newer = s.sessions[0].messages[0].clone();
+        newer.id = 99;
+        newer.content.clear();
+        s.sessions[0].messages.push(newer);
+        let old = s.sessions[0].messages[0].id;
+        s.tx.send(UiEvent::StopFailed("a".to_string(), old, "503".to_string()))
+            .unwrap();
+        s.poll_events();
+        assert!(s.sessions[0].messages[0].content.contains("503"));
+        assert!(s.sessions[0].messages[1].content.is_empty());
+        s.sessions[0].messages.pop();
+
+        // An Ask prompt the hub cannot vouch for reports it and leaves the queue.
+        s.streaming = false;
+        s.stream_key = None;
+        let hub = std::mem::replace(&mut s.hub_url, "http://127.0.0.1:9".to_string());
+        let agents = s.agents.clone();
+        s.prompt_queue.push_back(QueuedPrompt {
+            session: "b".to_string(),
+            workspace: None,
+            agent: None,
+            prompt: "q".to_string(),
+            mode: ChatMode::Ask,
+        });
+        s.tx.send(UiEvent::Agents {
+            hub: s.hub_url.clone(),
+            res: Err("offline".to_string()),
+        })
+        .unwrap();
+        s.poll_events();
+        assert!(s.prompt_queue.is_empty() && !s.streaming);
+        let last = s.sessions[1].messages.last().unwrap();
+        assert!(last.content.contains("offline"), "{}", last.content);
+        s.hub_url = hub;
+        s.agents = agents;
         s.streaming = false;
         s.stream_key = None;
 

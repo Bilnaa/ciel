@@ -1242,7 +1242,14 @@ async fn chat_endpoint(
                 stop.asked
             };
             if stop_now {
-                let _ = stop_run(&state_clone.http, &route, &run_id).await;
+                // The user is already told it is stopped: insist.
+                for _ in 0..5 {
+                    match stop_run(&state_clone.http, &route, &run_id).await {
+                        Ok(()) => break,
+                        Err(e) => eprintln!("could not stop the round: {e}"),
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
             let events_url = format!("{base}/v1/runs/{run_id}/events");
             let resp = match state_clone
