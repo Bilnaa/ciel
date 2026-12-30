@@ -109,8 +109,9 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
           cd ..
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/* --clobber
+          # No checkout in this job: tell gh which repository to publish to.
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" dist/* --title "Hermes Desk $RELEASE_TAG" --generate-notes
+            gh release create "$RELEASE_TAG" dist/* -R "$GITHUB_REPOSITORY" --title "Hermes Desk $RELEASE_TAG" --generate-notes
           fi
