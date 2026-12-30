@@ -61,13 +61,19 @@ Every route requires `Authorization: Bearer <token>` except `/health`.
 
 ## Downloads
 
-Prebuilt files are attached to each [release](https://github.com/Bilnaa/hermes-desk/releases):
-
-The files are built and attached by [`.github/workflows/release.yml`](.github/workflows/release.yml) on GitHub-hosted runners (ubuntu-24.04, macos-15) for every `v*` tag; `gh workflow run release.yml -f tag=v1.0.0` rebuilds and replaces them.
+Prebuilt files are attached to each [release](https://github.com/Bilnaa/hermes-desk/releases). They are built on GitHub-hosted runners by [`.github/workflows/release.yml`](.github/workflows/release.yml) (ubuntu-24.04, macos-15) on every `v*` tag: each artifact carries a build provenance attestation from `actions/attest`, and the release is published as an immutable release, so GitHub also signs a release attestation and the tag and assets can no longer be changed.
 
 - `Hermes-Desk-<version>-macos-arm64.zip` — the application bundle (`Hermes Desk.app`). Signed ad hoc, not notarised: on another Mac, right-click it and choose **Open** on first launch, or run `xattr -dr com.apple.quarantine "Hermes Desk.app"`.
 - `hermes-desk-<version>-macos-arm64` and `hermes-desk-<version>-linux-x86_64` — the CLI (`serve`, `mcp`, `connect`, `config`).
-- `SHA256SUMS` — checksums of the three files above.
+- `SHA256SUMS` — checksums of the three files above, for convenience.
+
+Verify a download with the GitHub CLI:
+
+```sh
+gh release verify v1.0.0 --repo Bilnaa/hermes-desk                      # the release and its assets
+gh release verify-asset v1.0.0 ./Hermes-Desk-1.0.0-macos-arm64.zip --repo Bilnaa/hermes-desk
+gh attestation verify ./Hermes-Desk-1.0.0-macos-arm64.zip --repo Bilnaa/hermes-desk  # built by this repo's workflow
+```
 
 ## Building
 
