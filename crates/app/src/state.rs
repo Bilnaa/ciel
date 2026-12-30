@@ -540,6 +540,19 @@ impl State {
             changed = true;
             match ev {
                 UiEvent::Round(id, ev) => self.round_event(id, ev),
+                UiEvent::ApprovalSent(round, id, res) => {
+                    let round = self.rounds.iter_mut().find(|r| r.id == round);
+                    let Some(round) = round else { continue };
+                    match res {
+                        Ok(()) => round.approvals.retain(|a| a.id != id),
+                        Err(e) => {
+                            if let Some(a) = round.approvals.iter_mut().find(|a| a.id == id) {
+                                a.sending = false;
+                                a.error = Some(e);
+                            }
+                        }
+                    }
+                }
                 UiEvent::RoundOver(id, res) => self.round_over(id, res),
                 UiEvent::StopFailed(key, message, e) => {
                     let err =

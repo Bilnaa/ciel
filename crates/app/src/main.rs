@@ -1,5 +1,6 @@
 mod activity;
 mod agents;
+mod approvals;
 mod chat;
 mod dialogs;
 mod menus;
@@ -22,7 +23,8 @@ mod workspaces;
 
 use crate::agents::{demo_agents, AGENT_PICKER, MODE_PICKER};
 use crate::model::{
-    new_session_record, now_ts, Message, SessionRecord, SettingsPage, SidePanel, Tab,
+    new_session_record, now_ts, Approval, Message, Round, SessionRecord, SettingsPage, SidePanel,
+    Tab,
 };
 use crate::onboarding::Onboarding;
 use crate::sessions::UndoNotice;
@@ -31,6 +33,7 @@ use crate::state::State;
 use crate::style::TITLEBAR_H;
 use crate::terminal::{TERM_COLS, TERM_ROWS};
 use crate::view::view;
+use ciel_core::client::HubClient;
 use ciel_core::config::Config;
 use ciel_core::protocol::{ChatMode, WorkspaceInfo};
 use rune::{App, AppSpec, KeyEvent, TextEdit, Tx, Waker};
@@ -168,6 +171,32 @@ fn main() {
         ("mode-menu", |s: &mut State| {
             demo_agents(s);
             s.dropdown_anchor = Some(MODE_PICKER);
+        }),
+        ("approval", |s: &mut State| {
+            demo_agents(s);
+            let session = s.current_session().key.clone();
+            let approval = |id: &str, command: &str| Approval {
+                id: id.to_string(),
+                command: command.to_string(),
+                description: "Deletes files recursively".to_string(),
+                choices: ["once", "session", "always", "deny"]
+                    .map(String::from)
+                    .to_vec(),
+                sending: false,
+                error: None,
+            };
+            s.rounds = vec![Round {
+                id: 1,
+                session,
+                client: HubClient::new("http://127.0.0.1:9", ""),
+                abort: None,
+                started: std::time::Instant::now(),
+                status: String::new(),
+                approvals: vec![
+                    approval("a", "rm -rf target/debug && cargo build --release"),
+                    approval("b", "rm -rf dist"),
+                ],
+            }];
         }),
         ("onboarding-agents", |s: &mut State| {
             demo_agents(s);

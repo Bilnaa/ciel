@@ -238,6 +238,8 @@ pub(crate) fn sidebar(s: &State, look: &Look) -> El {
                         })
                         .child(icon(&CLOCK, 14.0).color(muted)),
                 );
+        } else if s.awaits_approval(&key) {
+            item = item.child(text("Needs approval").font(BADGE).color(accent));
         } else if busy {
             item = item.child(shimmer_text(
                 &format!("sess-working-{key}"),

@@ -171,6 +171,19 @@ pub enum ChatEvent {
     Reasoning {
         text: String,
     },
+    /// The agent waits for the user before running a command.
+    Approval {
+        id: String,
+        command: String,
+        #[serde(default)]
+        description: String,
+        /// Answers Hermes accepts: `once`, `session`, `always`, `deny`.
+        choices: Vec<String>,
+    },
+    /// The request was answered, here or elsewhere, or ran out of time.
+    ApprovalOver {
+        id: String,
+    },
     Done {
         session_id: Option<String>,
         reply: String,

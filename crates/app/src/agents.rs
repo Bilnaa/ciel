@@ -329,6 +329,7 @@ mod agent_tests {
             abort: None,
             started: std::time::Instant::now(),
             status: String::new(),
+            approvals: Vec::new(),
         }
     }
 
@@ -369,6 +370,30 @@ mod agent_tests {
         assert!(!s.sessions[0].messages[0].content.contains("late"));
         assert_eq!(s.sessions[1].messages[0].content, "other");
         assert!(!s.is_busy("a") && s.streaming_here());
+
+        // A request shows on its own session until it is over; a failed answer can be retried.
+        let ask = ChatEvent::Approval {
+            id: "x".to_string(),
+            command: "rm".to_string(),
+            description: String::new(),
+            choices: vec!["once".to_string()],
+        };
+        s.tx.send(UiEvent::Round(2, ask)).unwrap();
+        s.poll_events();
+        assert!(s.awaits_approval("b") && !s.awaits_approval("a"));
+        s.answer_approval("x", "once");
+        assert!(s.rounds[0].approvals[0].sending);
+        let failed = Err("offline".to_string());
+        s.tx.send(UiEvent::ApprovalSent(2, "x".to_string(), failed))
+            .unwrap();
+        s.poll_events();
+        assert!(!s.rounds[0].approvals[0].sending);
+        let over = ChatEvent::ApprovalOver {
+            id: "x".to_string(),
+        };
+        s.tx.send(UiEvent::Round(2, over)).unwrap();
+        s.poll_events();
+        assert!(!s.awaits_approval("b"));
 
         // Stopping one leaves the other alone.
         s.rounds.push(round(&s, 3, "a"));

@@ -201,13 +201,15 @@ pub(crate) struct PersistedState {
 pub(crate) enum UiEvent {
     Workspaces(Result<Vec<WorkspaceInfo>, String>),
     Mounted(Result<WorkspaceInfo, String>),
-    /// `None` = the hub predates agents and modes.
     /// An event of a chat round, with the number of the round.
     Round(u64, ChatEvent),
     /// A round ended: the Hermes session it ran in, or why it failed.
     RoundOver(u64, Result<Option<String>, String>),
+    /// Round and request an answer was sent for, and why it did not get through.
+    ApprovalSent(u64, String, Result<(), String>),
     /// Session and message of a round that could not be stopped, and why.
     StopFailed(String, usize, String),
+    /// `None` = the hub predates agents and modes.
     Agents {
         hub: String,
         res: Result<Option<Vec<AgentInfo>>, String>,
@@ -266,6 +268,18 @@ pub(crate) struct Round {
     pub(crate) started: std::time::Instant,
     /// What the agent is doing, shown under the answer.
     pub(crate) status: String,
+    /// Commands waiting for the user's word, oldest first.
+    pub(crate) approvals: Vec<Approval>,
+}
+
+pub(crate) struct Approval {
+    pub(crate) id: String,
+    pub(crate) command: String,
+    pub(crate) description: String,
+    pub(crate) choices: Vec<String>,
+    /// An answer is on its way.
+    pub(crate) sending: bool,
+    pub(crate) error: Option<String>,
 }
 
 pub(crate) fn new_session_record(workspace_id: Option<String>) -> SessionRecord {

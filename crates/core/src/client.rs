@@ -272,6 +272,26 @@ impl HubClient {
         Ok(())
     }
 
+    /// Answers an approval request. `false`: it was already over.
+    pub async fn answer_approval(&self, session_key: &str, id: &str, choice: &str) -> Result<bool> {
+        let resp = self
+            .auth(self.http.post(format!("{}/chat/approval", self.base_url)))
+            .json(&json!({ "session_key": session_key, "id": id, "choice": choice }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 409 {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let v: Value = resp.json().await.unwrap_or_default();
+            let detail = v["error"].as_str().unwrap_or("no detail");
+            return Err(anyhow!("HTTP {status}: {detail}"));
+        }
+        Ok(true)
+    }
+
     /// Streams a chat round. The round runs on the hub and its events are logged there, so a
     /// connection drop is resumed at the last event received (`/chat/run/{round}?after=N`)
     /// instead of losing the answer — the reconnection behaviour of T3 Connect.
@@ -365,8 +385,10 @@ where
                 if data.is_empty() {
                     continue;
                 }
+                // Counted even when a newer hub sends a kind we do not know, or a resume would
+                // replay events already shown.
+                st.seen += 1;
                 if let Ok(ev) = serde_json::from_str::<ChatEvent>(data) {
-                    st.seen += 1;
                     // A failed round is over: the hub closes its stream, nothing to resume.
                     if matches!(ev, ChatEvent::Error { .. }) {
                         st.done = true;
