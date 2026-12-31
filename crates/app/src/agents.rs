@@ -294,6 +294,7 @@ mod agent_tests {
     use crate::agents::{demo_agents, offered_agents};
     use crate::model::{new_session_record, QueuedPrompt, Round, SessionRecord, UiEvent};
     use crate::state::State;
+    use ciel_core::config::Config;
     use ciel_core::protocol::{AgentInfo, AgentStatus, ChatEvent, ChatMode};
     use rune::TextEdit;
 
@@ -497,7 +498,12 @@ mod agent_tests {
 
         // Writing in a settled session brings it back to the list.
         s.current_session_mut().settled_at = Some(1);
-        s.hub_url = "http://127.0.0.1:9".to_string();
+        // A hub that never answers: only the events below count.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        s.hub_url = format!("http://{}", silent.local_addr().unwrap());
+        let mut cfg = Config::load().unwrap_or_default();
+        cfg.server_url = s.hub_url.clone();
+        cfg.save().unwrap();
         s.prompt_input = TextEdit::new("hello");
         s.send_prompt();
         assert_eq!(s.current_session().settled_at, None);
