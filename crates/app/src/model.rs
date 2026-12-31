@@ -190,6 +190,9 @@ pub(crate) struct PersistedState {
     pub(crate) chat_w: f32,
     #[serde(default = "default_auto_settle_days")]
     pub(crate) auto_settle_days: u32,
+    /// Delete sessions without asking (T3 Code's `confirmThreadDelete`, inverted).
+    #[serde(default)]
+    pub(crate) skip_delete_confirm: bool,
     /// The setup assistant was completed or skipped once: do not show it again on launch.
     #[serde(default)]
     pub(crate) setup_done: bool,

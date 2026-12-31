@@ -2,7 +2,8 @@
 
 use crate::chat::chat_page;
 use crate::dialogs::{
-    linked_folders_modal, new_workspace_modal, rename_workspace_modal, workspace_picker_modal,
+    delete_sessions_modal, linked_folders_modal, new_workspace_modal, rename_workspace_modal,
+    workspace_picker_modal,
 };
 use crate::menus::{context_menu, dropdown};
 use crate::model::{ContextMenuTarget, MediaState, Tab};
@@ -200,6 +201,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             hover_bg,
             pressed_bg,
         ));
+    }
+    if !s.delete_pending.is_empty() {
+        layered = layered.child(delete_sessions_modal(s, dark, look));
     }
     if let Some((mx, my, target)) = s.context_menu.clone() {
         layered = context_menu(s, look, mx, my, target, layered);

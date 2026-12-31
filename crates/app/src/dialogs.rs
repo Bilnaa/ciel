@@ -1,7 +1,7 @@
 //! Modal dialogs about workspaces.
 
 use crate::state::State;
-use crate::style::{BADGE, BODY, LABEL, LABEL_SM, TITLE};
+use crate::style::{danger, Look, BADGE, BODY, LABEL, LABEL_SM, TITLE};
 use crate::widgets::{kbd_pill, workspace_badge};
 use crate::workspaces::{dir_browse, set_path_field};
 use rune::{col, el, icon, row, rule, text, text_input, Color, Cursor, El, ScrollSpec, Shadow};
@@ -1003,6 +1003,102 @@ pub(crate) fn linked_folders_modal(
                     s.folders_target = None;
                     s.folders_error.clear();
                 }),
+        )
+        .child(modal.absolute(dlg_x, dlg_y))
+}
+
+/// Question asked before sessions are deleted (T3 Code's destructive confirm dialog).
+pub(crate) fn delete_sessions_modal(s: &State, dark: bool, look: &Look) -> El {
+    let Look {
+        surface_raised,
+        border,
+        fg,
+        muted,
+        hover_bg,
+        pressed_bg,
+        ..
+    } = *look;
+    let [win_w, win_h] = rune::memo::layout_size("zoom").unwrap_or([1200.0, 800.0]);
+    let dlg_w = (win_w - 32.0).clamp(0.0, 400.0);
+    let dlg_x = (win_w - dlg_w) / 2.0;
+    let dlg_y = ((win_h * 0.28).max(0.0)).min((win_h - 200.0).max(0.0));
+
+    let (title, note) = match s.delete_pending.as_slice() {
+        [key] => {
+            let title = s.sessions.iter().find(|x| &x.key == key);
+            (
+                format!(
+                    "Delete session \"{}\"?",
+                    title.map_or("", |x| x.title.as_str())
+                ),
+                "This permanently clears its conversation history from Ciel.",
+            )
+        }
+        keys => (
+            format!("Delete {} sessions?", keys.len()),
+            "This permanently clears their conversation history from Ciel.",
+        ),
+    };
+    let button = |key: &str| {
+        el().key(key)
+            .role("button")
+            .cursor(Cursor::Pointer)
+            .h(30.0)
+            .px(12.0)
+            .center()
+            .radius(6.0)
+    };
+    let cancel = button("delete-cancel")
+        .border(1.0, border)
+        .hover(hover_bg)
+        .press(pressed_bg)
+        .on_press(|s: &mut State| s.delete_pending.clear())
+        .child(text("Cancel").font(LABEL_SM).color(fg));
+    let confirm = button("delete-confirm")
+        .fill(danger())
+        .hover(danger().alpha(0.88))
+        .press(danger().alpha(0.78))
+        .on_press(|s: &mut State| s.delete_pending_sessions())
+        .child(text("Confirm").font(LABEL_SM).color(Color::WHITE));
+
+    let modal = col()
+        .key("delete-sessions-modal")
+        .w(dlg_w)
+        .px(18.0)
+        .py(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(surface_raised)
+        .border(1.0, border)
+        .box_shadow(Shadow {
+            y: 16.0,
+            blur: 40.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(if dark { 0.55 } else { 0.22 }),
+            ..Shadow::default()
+        })
+        .child(text(title).font(TITLE).color(fg).wrap())
+        .child(text(note).font(LABEL_SM).color(muted).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .justify_end()
+                .center_y()
+                .child(cancel)
+                .child(confirm),
+        );
+    el().key("delete-sessions-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key("delete-sessions-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(if dark { 0.48 } else { 0.28 }))
+                .on_press(|s: &mut State| s.delete_pending.clear()),
         )
         .child(modal.absolute(dlg_x, dlg_y))
 }

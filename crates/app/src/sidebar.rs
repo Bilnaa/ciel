@@ -3,7 +3,7 @@
 use crate::model::{now_ts, relative_age, ContextMenuTarget, Tab};
 use crate::sessions::UNDO_WINDOW_S;
 use crate::state::State;
-use crate::style::{Look, BADGE, LABEL, LABEL_SM, SIDEBAR_W};
+use crate::style::{danger, Look, BADGE, LABEL, LABEL_SM, SIDEBAR_W};
 use crate::widgets::{action_row, shimmer_text, workspace_badge, CLOCK};
 use rune::{col, el, icon, row, text, Color, Cursor, El, PointerPress, ScrollSpec, Tx};
 use rune_theme_opencode::icons as ic;
@@ -95,15 +95,15 @@ pub(crate) fn sidebar(s: &State, look: &Look) -> El {
                     .grow(1.0),
             )
             .child(
-                el().key("bulk-close")
+                el().key("bulk-delete")
                     .role("button")
                     .cursor(Cursor::Pointer)
                     .px(6.0)
                     .py(2.0)
                     .radius(4.0)
                     .hover(hover_bg)
-                    .on_press(|s: &mut State| s.close_selected_sessions())
-                    .child(text("Close").font(BADGE).color(Color::srgb_u8(239, 68, 68))),
+                    .on_press(|s: &mut State| s.request_delete_selected())
+                    .child(text("Delete").font(BADGE).color(danger())),
             )
             .child(
                 el().key("bulk-clear")

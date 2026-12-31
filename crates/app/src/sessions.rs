@@ -338,55 +338,63 @@ impl State {
         }
     }
 
-    pub(crate) fn close_session(&mut self, idx: usize) {
-        if self.sessions.len() <= 1 || idx >= self.sessions.len() {
-            return;
+    /// Deletes sessions, asking first unless the setting is off. T3 Code's
+    /// `confirmAndDeleteThread`.
+    pub(crate) fn request_delete(&mut self, idxs: &[usize]) {
+        self.context_menu = None;
+        // Keys, not indexes: the list may move while the question is open.
+        let sessions = idxs.iter().filter_map(|&i| self.sessions.get(i));
+        self.delete_pending = sessions.map(|s| s.key.clone()).collect();
+        if !self.confirm_delete {
+            self.delete_pending_sessions();
         }
-        self.remove_sessions(&[idx]);
     }
 
-    /// Stops and removes sessions, given in increasing order. The open one stays open unless
-    /// it is among them.
-    fn remove_sessions(&mut self, idxs: &[usize]) {
-        let open = self.current_session().key.clone();
-        for &idx in idxs.iter().rev() {
-            let key = self.sessions[idx].key.clone();
-            self.stop_session(&key);
-            self.sessions.remove(idx);
+    pub(crate) fn request_delete_selected(&mut self) {
+        let mut idxs: Vec<usize> = self.selected_sessions.iter().copied().collect();
+        idxs.sort_unstable();
+        self.request_delete(&idxs);
+    }
+
+    /// Stops and deletes the sessions the question was about. The open one stays open unless it
+    /// is among them: then the latest active session of its workspace opens, or a new one.
+    pub(crate) fn delete_pending_sessions(&mut self) {
+        let keys = std::mem::take(&mut self.delete_pending);
+        if keys.is_empty() {
+            return;
         }
+        for key in &keys {
+            self.stop_session(key);
+        }
+        let mut open = self.current_session().key.clone();
+        if keys.contains(&open) {
+            let now = now_ts();
+            let workspace = self.current_session().workspace_id.clone();
+            let next = self
+                .sessions
+                .iter()
+                .filter(|s| !keys.contains(&s.key) && s.workspace_id == workspace)
+                .filter(|s| Self::is_active_session(s, now))
+                .max_by_key(|s| s.updated_at)
+                .map(|s| s.key.clone());
+            self.active_workspace = workspace.clone();
+            open = next.unwrap_or_else(|| {
+                self.create_session_in(workspace);
+                self.current_session().key.clone()
+            });
+        }
+        self.sessions.retain(|s| !keys.contains(&s.key));
+        self.active_session = self
+            .sessions
+            .iter()
+            .position(|s| s.key == open)
+            .unwrap_or(0);
         self.selected_sessions.clear();
         self.selection_anchor = None;
         self.hovered_session = None;
-        match self.sessions.iter().position(|s| s.key == open) {
-            Some(idx) => self.active_session = idx,
-            None => {
-                self.active_session = self.active_session.min(self.sessions.len() - 1);
-                // The next prompt goes to the folder of the session now on screen.
-                if let Some(ws) = self.current_session().workspace_id.clone() {
-                    self.active_workspace = Some(ws);
-                }
-            }
-        }
+        self.sync_media();
+        self.sync_titles();
         self.persist();
-    }
-
-    pub(crate) fn close_selected_sessions(&mut self) {
-        if self.selected_sessions.is_empty() {
-            return;
-        }
-        let mut to_remove: Vec<usize> = self
-            .selected_sessions
-            .iter()
-            .copied()
-            .filter(|&i| i < self.sessions.len())
-            .collect();
-        to_remove.sort_unstable();
-        to_remove.dedup();
-        // Keep at least one session
-        if to_remove.len() >= self.sessions.len() {
-            to_remove.pop();
-        }
-        self.remove_sessions(&to_remove);
     }
 
     pub(crate) fn click_session(&mut self, idx: usize, shift: bool, cmd: bool) {

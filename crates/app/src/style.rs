@@ -4,6 +4,12 @@ use crate::opencode_style;
 use rune::{Color, TextStyle};
 
 // OpenCode (Rune) typography & layout constants (opencode-ui/src/widgets.rs, session-view/src/composer/mod.rs, shell/view/sidebar.rs)
+
+/// Red of the actions that delete.
+pub(crate) fn danger() -> Color {
+    Color::srgb_u8(239, 68, 68)
+}
+
 pub(crate) const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 pub(crate) const LABEL: TextStyle = opencode_style::UI_MED;
 pub(crate) const LABEL_SM: TextStyle = opencode_style::UI_SMALL;
