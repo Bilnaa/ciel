@@ -301,6 +301,27 @@ impl State {
         self.persist();
     }
 
+    /// Opens a conversation in a workspace: a blank one already there, or a new one. The
+    /// conversation on screen keeps its own folder.
+    pub(crate) fn open_workspace(&mut self, id: String) {
+        let now = now_ts();
+        let blank = |s: &SessionRecord| {
+            s.messages.is_empty() && s.session_id.is_none() && Self::is_active_session(s, now)
+        };
+        let at = if blank(self.current_session()) {
+            Some(self.active_session)
+        } else {
+            self.sessions.iter().position(blank)
+        };
+        match at {
+            Some(idx) => {
+                self.active_session = idx;
+                self.select_workspace(Some(id));
+            }
+            None => self.create_session_in(Some(id)),
+        }
+    }
+
     pub(crate) fn close_session(&mut self, idx: usize) {
         if self.sessions.len() <= 1 || idx >= self.sessions.len() {
             return;
@@ -409,6 +430,7 @@ mod settle_tests {
             auto_settle_disabled: false,
             agent: None,
             mode: ChatMode::default(),
+            round: None,
         }
     }
 

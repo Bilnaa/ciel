@@ -60,6 +60,7 @@ fn main() {
             }];
             s.active_workspace = Some("workstation-mobile".to_string());
             s.sessions = vec![SessionRecord {
+round: None,
                 key: "desk-demo".to_string(),
                 title: "Run tests & check diff".to_string(),
                 session_id: None,
@@ -190,7 +191,8 @@ fn main() {
                 session,
                 client: HubClient::new("http://127.0.0.1:9", ""),
                 abort: None,
-                started: std::time::Instant::now(),
+                started: Some(std::time::Instant::now()),
+                saved: std::time::Instant::now(),
                 status: String::new(),
                 approvals: vec![
                     approval("a", "rm -rf target/debug && cargo build --release"),
@@ -219,6 +221,7 @@ fn main() {
             }];
             let now = now_ts();
             let mk = |key: &str, title: &str, updated_at: i64| SessionRecord {
+                round: None,
                 key: key.to_string(),
                 title: title.to_string(),
                 session_id: None,

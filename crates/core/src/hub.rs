@@ -118,8 +118,8 @@ struct StopState {
     run: Option<(AgentRoute, String)>,
 }
 
-/// How long a finished round stays resumable.
-const RUN_TTL: Duration = Duration::from_secs(300);
+/// How long a finished round stays resumable: the application may be reopened hours later.
+const RUN_TTL: Duration = Duration::from_secs(24 * 3600);
 
 impl ChatRun {
     fn new(session_key: &str) -> Arc<Self> {
@@ -274,6 +274,21 @@ async fn stop_run(http: &reqwest::Client, route: &AgentRoute, run_id: &str) -> R
     } else {
         Err(format!("Hermes HTTP {status}"))
     }
+}
+
+/// Session a run writes to. Hermes leaves it out of the answer to `POST /v1/runs`, and moves a
+/// long conversation to another session when it compresses it.
+async fn run_session(http: &reqwest::Client, route: &AgentRoute, run_id: &str) -> Option<String> {
+    let resp = http
+        .get(format!("{}/v1/runs/{run_id}", route.base))
+        .bearer_auth(&route.key)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = resp.json().await.ok()?;
+    let sid = v["session_id"].as_str().filter(|s| !s.is_empty())?;
+    Some(sid.to_string())
 }
 
 /// Waits until Hermes reports the run as over. The event stream can break while the agent keeps
@@ -1277,13 +1292,6 @@ async fn chat_endpoint(
                 .as_str()
                 .map(String::from)
                 .or(existing_sid);
-            if let Some(ref sid) = new_sid {
-                state_clone
-                    .sessions
-                    .lock()
-                    .await
-                    .insert(session_key_clone, sid.clone());
-            }
             if run_id.is_empty() {
                 let ev = ChatEvent::Error {
                     error: "Hermes /v1/runs returned empty run_id".to_string(),
@@ -1438,8 +1446,18 @@ async fn chat_endpoint(
                     error: error.to_string(),
                 });
             }
+            let sid = run_session(&state_clone.http, &route, &run_id)
+                .await
+                .or(new_sid);
+            if let Some(ref sid) = sid {
+                state_clone
+                    .sessions
+                    .lock()
+                    .await
+                    .insert(session_key_clone, sid.clone());
+            }
             let done = ChatEvent::Done {
-                session_id: new_sid,
+                session_id: sid,
                 reply: full_reply,
                 input_tokens,
                 output_tokens,

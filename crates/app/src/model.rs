@@ -168,6 +168,9 @@ pub(crate) struct SessionRecord {
     pub(crate) agent: Option<String>,
     #[serde(default)]
     pub(crate) mode: ChatMode,
+    /// Hub round still writing the last answer, picked back up if the application restarts.
+    #[serde(default)]
+    pub(crate) round: Option<String>,
 }
 
 /// Inactivity after which a session settles itself, in days. T3 Code defaults to 7
@@ -241,6 +244,10 @@ pub(crate) enum UiEvent {
 
 impl Message {
     pub(crate) fn append_error(&mut self, err: &str) {
+        // The same failure at every launch is said once.
+        if self.content.ends_with(&format!("[error] {err}")) {
+            return;
+        }
         if !self.content.is_empty() {
             self.content.push_str("\n\n");
         }
@@ -265,7 +272,10 @@ pub(crate) struct Round {
     /// Hub the round was sent to: Settings may name another one since.
     pub(crate) client: HubClient,
     pub(crate) abort: Option<tokio::task::AbortHandle>,
-    pub(crate) started: std::time::Instant,
+    /// `None` for a round picked up after a restart: how long it took is not known.
+    pub(crate) started: Option<std::time::Instant>,
+    /// Last time the answer was written to disk.
+    pub(crate) saved: std::time::Instant,
     /// What the agent is doing, shown under the answer.
     pub(crate) status: String,
     /// Commands waiting for the user's word, oldest first.
@@ -295,5 +305,6 @@ pub(crate) fn new_session_record(workspace_id: Option<String>) -> SessionRecord 
         auto_settle_disabled: false,
         agent: None,
         mode: ChatMode::default(),
+        round: None,
     }
 }

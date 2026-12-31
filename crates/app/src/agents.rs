@@ -327,7 +327,8 @@ mod agent_tests {
             session: session.to_string(),
             client: s.client().unwrap(),
             abort: None,
-            started: std::time::Instant::now(),
+            started: None,
+            saved: std::time::Instant::now(),
             status: String::new(),
             approvals: Vec::new(),
         }
@@ -473,6 +474,66 @@ mod agent_tests {
         assert_eq!(
             s.agent_of(&new_session_record(None)).as_deref(),
             Some("coder")
+        );
+
+        // Opening a workspace leaves the conversation on screen in its own folder.
+        s.rounds.clear();
+        s.active_session = 0;
+        let (key, folder) = (
+            s.sessions[0].key.clone(),
+            s.sessions[0].workspace_id.clone(),
+        );
+        let count = s.sessions.len();
+        s.open_workspace("ws".to_string());
+        assert_eq!(s.sessions.len(), count + 1);
+        assert_eq!(s.current_session().workspace_id.as_deref(), Some("ws"));
+        assert!(s.current_session().messages.is_empty());
+        let before = s.sessions.iter().find(|x| x.key == key).unwrap();
+        assert_eq!(before.workspace_id, folder);
+        // A blank conversation is reused rather than piling up.
+        s.open_workspace("ws2".to_string());
+        assert_eq!(s.sessions.len(), count + 1);
+        assert_eq!(s.current_session().workspace_id.as_deref(), Some("ws2"));
+
+        // Writing in a settled session brings it back to the list.
+        s.current_session_mut().settled_at = Some(1);
+        s.hub_url = "http://127.0.0.1:9".to_string();
+        s.prompt_input = TextEdit::new("hello");
+        s.send_prompt();
+        assert_eq!(s.current_session().settled_at, None);
+
+        // Quitting mid-answer: the next process has the partial answer and follows the round.
+        let id = s.rounds.last().unwrap().id;
+        let key = s.current_session().key.clone();
+        let started = || ChatEvent::Started {
+            round: "r1".to_string(),
+        };
+        s.tx.send(delta(id, "half")).unwrap();
+        s.poll_events();
+        s.persist();
+        s.tx.send(UiEvent::Round(id, started())).unwrap();
+        s.tx.send(delta(id, "half")).unwrap();
+        s.poll_events();
+        s.persist();
+        let mut again = State::new();
+        let at = again.sessions.iter().position(|x| x.key == key).unwrap();
+        assert_eq!(again.sessions[at].round.as_deref(), Some("r1"));
+        assert_eq!(again.sessions[at].messages.last().unwrap().content, "half");
+        assert!(again.is_busy(&key));
+        // The answer is told again from its beginning, not appended to what was saved.
+        let id = again.rounds.iter().find(|r| r.session == key).unwrap().id;
+        again.tx.send(UiEvent::Round(id, started())).unwrap();
+        again.tx.send(delta(id, "half and the rest")).unwrap();
+        again
+            .tx
+            .send(UiEvent::RoundOver(id, Ok(Some("sid".to_string()))))
+            .unwrap();
+        again.poll_events();
+        let rec = &again.sessions[at];
+        assert_eq!(rec.messages.last().unwrap().content, "half and the rest");
+        assert_eq!(
+            (rec.round.as_deref(), rec.session_id.as_deref()),
+            (None, Some("sid"))
         );
         std::fs::remove_dir_all(dir).ok();
     }
