@@ -108,6 +108,10 @@ pub(crate) struct State {
     pub(crate) undo_notice: Option<UndoNotice>,
     /// Inactivity after which a session settles itself, in days; 0 = never.
     pub(crate) auto_settle_days: u32,
+    /// Ask before deleting a session.
+    pub(crate) confirm_delete: bool,
+    /// Keys of the sessions the delete question on screen is about.
+    pub(crate) delete_pending: Vec<String>,
     /// Shelves of the sidebar: settled and snoozed sessions are listed apart, collapsed.
     pub(crate) settled_open: bool,
     pub(crate) snoozed_open: bool,
@@ -249,6 +253,8 @@ impl State {
             hovered_session: None,
             undo_notice: None,
             auto_settle_days: saved.auto_settle_days,
+            confirm_delete: !saved.skip_delete_confirm,
+            delete_pending: Vec::new(),
             settled_open: false,
             snoozed_open: false,
             dropdown_anchor: None,
@@ -304,6 +310,7 @@ impl State {
             dark_override: self.dark_override,
             chat_w: self.chat_w,
             auto_settle_days: self.auto_settle_days,
+            skip_delete_confirm: !self.confirm_delete,
             setup_done: self.setup_done,
             enabled_agents: self.enabled_agents.clone(),
             last_agent: self.last_agent.clone(),
@@ -387,6 +394,13 @@ impl State {
         if self.onboarding.is_some() {
             if ev.key == Key::Enter {
                 self.onboarding_next();
+            }
+            return true;
+        }
+        if !self.delete_pending.is_empty() {
+            // Enter does not confirm: a stray key must not delete.
+            if ev.key == Key::Escape {
+                self.delete_pending.clear();
             }
             return true;
         }

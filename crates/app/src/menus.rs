@@ -4,7 +4,7 @@ use crate::agents::{agent_note, mode_hint, AGENT_PICKER, MODE_PICKER};
 use crate::model::{now_ts, ContextMenuTarget, SettingsPage, SidePanel, Tab};
 use crate::sessions::snooze_presets;
 use crate::state::State;
-use crate::style::{Look, BADGE, LABEL, LABEL_SM};
+use crate::style::{danger, Look, BADGE, LABEL, LABEL_SM};
 use crate::widgets::{workspace_badge, CLOCK};
 use ciel_core::protocol::{AgentStatus, ChatMode, WorkspaceInfo};
 use rune::{
@@ -54,6 +54,22 @@ pub(crate) fn context_menu(
                     .min_w(0.0),
             )
             .child(text(hint).font(BADGE).color(muted))
+    };
+    let delete_row = |label: String| {
+        row()
+            .key("cm-delete")
+            .role("button")
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(28.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .hover(hover_bg)
+            .press(pressed_bg)
+            .child(icon(&ic::TRASH, 14.0).color(danger()))
+            .child(text(label).font(LABEL_SM).color(danger()))
     };
     let mut menu = col()
         .key("context-menu-card")
@@ -210,28 +226,8 @@ pub(crate) fn context_menu(
                 let count = s.selected_sessions.len();
                 menu = menu
                     .child(
-                        row()
-                            .key("cm-bulk-close")
-                            .role("button")
-                            .cursor(Cursor::Pointer)
-                            .w_full()
-                            .h(28.0)
-                            .px(10.0)
-                            .gap(8.0)
-                            .center_y()
-                            .radius(6.0)
-                            .hover(hover_bg)
-                            .press(pressed_bg)
-                            .on_press(|s: &mut State| {
-                                s.context_menu = None;
-                                s.close_selected_sessions();
-                            })
-                            .child(icon(&ic::CLOSE, 14.0).color(Color::srgb_u8(239, 68, 68)))
-                            .child(
-                                text(format!("Close ({count})"))
-                                    .font(LABEL_SM)
-                                    .color(Color::srgb_u8(239, 68, 68)),
-                            ),
+                        delete_row(format!("Delete ({count})"))
+                            .on_press(|s: &mut State| s.request_delete_selected()),
                     )
                     .child(
                         ctx_row("cm-clear-sel", &ic::CLOSE, "Clear selection", "Esc").on_press(
@@ -242,13 +238,16 @@ pub(crate) fn context_menu(
                             },
                         ),
                     );
-            } else if s.sessions.len() > 1 {
-                menu = menu.child(ctx_row("cm-close", &ic::CLOSE, "Close tab", "").on_press(
-                    move |s: &mut State| {
-                        s.context_menu = None;
-                        s.close_session(idx);
-                    },
-                ));
+            } else {
+                let label = if s.confirm_delete {
+                    "Delete…"
+                } else {
+                    "Delete"
+                };
+                menu = menu.child(rule(1.0, border)).child(
+                    delete_row(label.to_string())
+                        .on_press(move |s: &mut State| s.request_delete(&[idx])),
+                );
             }
         }
         ContextMenuTarget::SnoozeMenu(idxs) => {

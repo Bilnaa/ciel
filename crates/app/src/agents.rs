@@ -528,6 +528,38 @@ mod agent_tests {
         assert_eq!(tabs(&s), [s.current_session().key.clone()]);
         assert!(s.current_session().messages.is_empty());
 
+        // Deleting asks first. The latest active session of the same workspace takes over.
+        let saved = s.sessions.clone();
+        for (i, sess) in s.sessions.iter_mut().enumerate() {
+            sess.settled_at = None;
+            sess.workspace_id = None;
+            sess.updated_at = i as i64;
+        }
+        let last = s.sessions.len() - 1;
+        s.sessions[last].settled_at = Some(1);
+        s.sessions[last - 1].workspace_id = Some("elsewhere".to_string());
+        let heir = s.sessions[last - 2].key.clone();
+        s.active_session = 0;
+        let gone = s.current_session().key.clone();
+        s.request_delete(&[0]);
+        assert_eq!(s.sessions.len(), last + 1);
+        s.delete_pending.clear();
+        s.delete_pending_sessions();
+        assert_eq!(s.sessions.len(), last + 1);
+        s.request_delete(&[0]);
+        s.delete_pending_sessions();
+        assert!(s.sessions.iter().all(|x| x.key != gone));
+        assert_eq!(s.current_session().key, heir);
+        // Without the question it goes at once, and deleting everything leaves a new session.
+        s.confirm_delete = false;
+        let every: Vec<usize> = (0..s.sessions.len()).collect();
+        s.request_delete(&every);
+        assert_eq!(s.sessions.len(), 1);
+        assert!(s.current_session().messages.is_empty() && s.current_session().key != heir);
+        s.confirm_delete = true;
+        s.sessions = saved;
+        s.active_session = 0;
+
         // Writing in a settled session brings it back to the list.
         s.current_session_mut().settled_at = Some(1);
         // A hub that never answers: only the events below count.

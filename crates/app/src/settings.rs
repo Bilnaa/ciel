@@ -102,6 +102,42 @@ pub(crate) fn settings_page(s: &State, look: &Look) -> El {
         .child(auto_seg("auto-7", "7 days", 7))
         .child(auto_seg("auto-30", "30 days", 30));
 
+    // T3 Code's `confirmThreadDelete`.
+    let confirm_seg = |key: &str, label: &str, ask: bool| {
+        let active = s.confirm_delete == ask;
+        el().key(key)
+            .role("button")
+            .cursor(Cursor::Pointer)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(if active {
+                pressed_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if active { Color::TRANSPARENT } else { hover_bg })
+            .on_press(move |s: &mut State| {
+                s.confirm_delete = ask;
+                s.persist();
+            })
+            .child(
+                text(label)
+                    .font(LABEL_SM)
+                    .color(if active { fg } else { muted }),
+            )
+    };
+    let confirm_control = row()
+        .gap(2.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(7.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(confirm_seg("confirm-delete-off", "Off", false))
+        .child(confirm_seg("confirm-delete-on", "On", true));
+
     let save_btn = el()
         .key("save-settings")
         .role("button")
@@ -307,6 +343,15 @@ pub(crate) fn settings_page(s: &State, look: &Look) -> El {
                 fg,
                 muted,
                 auto_settle_control,
+                wrap_rows,
+            ),
+            setting_row(
+                "row-confirm-delete",
+                "Delete confirmation",
+                "Ask before deleting a session and its conversation history",
+                fg,
+                muted,
+                confirm_control,
                 wrap_rows,
             ),
         ],
