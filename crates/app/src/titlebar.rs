@@ -60,7 +60,8 @@ pub(crate) fn titlebar(s: &State, look: &Look, insets: rune::ChromeInsets) -> El
 
     // OpenCode titlebar tab strip: [project badge] Session Title pills + '+' button
     let mut tab_strip = row().key("hd-session-tabs").gap(4.0).center_y();
-    for (idx, sess) in s.sessions.iter().take(6).enumerate() {
+    for idx in s.tab_indexes().into_iter().take(6) {
+        let sess = &s.sessions[idx];
         let is_active = idx == s.active_session && s.tab == Tab::Chat;
         let is_multi = s.selected_sessions.contains(&idx);
         let ws_info = sess

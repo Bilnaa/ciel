@@ -168,7 +168,8 @@ impl State {
     }
 
     /// Settle sessions (T3 Code's `thread.settle`): they leave the active list for the
-    /// Settled shelf. A run in progress keeps its session, and an undo is offered.
+    /// Settled shelf. A run in progress keeps its session, and an undo is offered. Settling the
+    /// session on screen opens the next active one, or a new one when none is left.
     pub(crate) fn settle_sessions(&mut self, idxs: &[usize], now: i64) {
         let busy = self.busy_sessions();
         let mut prev = Vec::new();
@@ -190,31 +191,46 @@ impl State {
         } else {
             "Settled".to_string()
         };
+        let open = &self.current_session().key;
+        let leave = prev.iter().any(|(key, ..)| key == open);
         self.offer_undo(&label, prev);
+        if leave {
+            self.open_next_session(now);
+        }
         self.persist();
+    }
+
+    fn open_next_session(&mut self, now: i64) {
+        // Indexes move when a session is added.
+        self.selected_sessions.clear();
+        self.selection_anchor = None;
+        let n = self.sessions.len();
+        let next = (1..n)
+            .map(|step| (self.active_session + step) % n)
+            .find(|&idx| Self::is_active_session(&self.sessions[idx], now));
+        match next {
+            Some(idx) => {
+                self.active_session = idx;
+                self.active_workspace = self.sessions[idx].workspace_id.clone();
+                self.sync_media();
+                self.sync_titles();
+            }
+            None => self.create_session(),
+        }
+    }
+
+    /// Sessions with a tab in the title bar: all but the settled ones. A settled session opened
+    /// from its shelf has one while it is on screen.
+    pub(crate) fn tab_indexes(&self) -> Vec<usize> {
+        (0..self.sessions.len())
+            .filter(|&idx| self.sessions[idx].settled_at.is_none() || idx == self.active_session)
+            .collect()
     }
 
     /// Settle the session open in the chat, then open the next active one. T3 Code's
     /// `settleAndAdvance`.
     pub(crate) fn settle_and_advance(&mut self) {
-        let now = now_ts();
-        let idx = self.active_session;
-        if idx >= self.sessions.len()
-            || self.streaming_here()
-            || self.sessions[idx].settled_at.is_some()
-        {
-            return;
-        }
-        self.settle_sessions(&[idx], now);
-        let n = self.sessions.len();
-        for step in 1..n {
-            let cand = (idx + step) % n;
-            if Self::is_active_session(&self.sessions[cand], now) {
-                self.active_session = cand;
-                self.active_workspace = self.sessions[cand].workspace_id.clone();
-                break;
-            }
-        }
+        self.settle_sessions(&[self.active_session], now_ts());
     }
 
     pub(crate) fn unsettle_session(&mut self, idx: usize) {
@@ -382,8 +398,10 @@ impl State {
                 (idx, anchor)
             };
             self.selected_sessions.clear();
+            // Settled sessions are listed apart: a range does not reach across.
+            let settled = |i: usize| self.sessions.get(i).map(|s| s.settled_at.is_some());
             for i in lo..=hi {
-                if i < self.sessions.len() {
+                if settled(i).is_some() && settled(i) == settled(idx) {
                     self.selected_sessions.insert(i);
                 }
             }

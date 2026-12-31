@@ -496,6 +496,38 @@ mod agent_tests {
         assert_eq!(s.sessions.len(), count + 1);
         assert_eq!(s.current_session().workspace_id.as_deref(), Some("ws2"));
 
+        // Settling closes the tab. The session on screen gives way to the next active one.
+        let tabs = |s: &State| -> Vec<String> {
+            let keys = s.tab_indexes().into_iter();
+            keys.map(|i| s.sessions[i].key.clone()).collect()
+        };
+        let all = tabs(&s);
+        assert_eq!(all.len(), count + 1);
+        let settled = s.current_session().key.clone();
+        s.settle_sessions(&[s.active_session], 1);
+        assert_ne!(s.current_session().key, settled);
+        assert_eq!(s.current_session().settled_at, None);
+        assert!(!tabs(&s).contains(&settled));
+        // Read from its shelf, it has a tab for as long as it is on screen.
+        let at = s.sessions.iter().position(|x| x.key == settled).unwrap();
+        s.click_session(at, false, false);
+        assert!(tabs(&s).contains(&settled));
+        s.undo_last();
+        assert_eq!(tabs(&s), all);
+        // A range does not pick up settled sessions, which have no tab.
+        s.sessions[1].settled_at = Some(1);
+        s.click_session(0, false, false);
+        s.click_session(2, true, false);
+        assert!(!s.selected_sessions.contains(&1));
+        assert!(s.selected_sessions.contains(&0) && s.selected_sessions.contains(&2));
+        s.sessions[1].settled_at = None;
+        // Settling everything leaves a new session on screen.
+        let every: Vec<usize> = (0..s.sessions.len()).collect();
+        s.settle_sessions(&every, 1);
+        assert_eq!(s.sessions.len(), count + 2);
+        assert_eq!(tabs(&s), [s.current_session().key.clone()]);
+        assert!(s.current_session().messages.is_empty());
+
         // Writing in a settled session brings it back to the list.
         s.current_session_mut().settled_at = Some(1);
         // A hub that never answers: only the events below count.
