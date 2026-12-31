@@ -265,12 +265,14 @@ pub(crate) fn sidebar(s: &State, look: &Look) -> El {
                 sess.workspace_id.clone(),
             )
         };
-        let ws_label = tag
+        let ws_info = tag
             .as_deref()
-            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid))
-            .map(|w| w.name.clone())
-            .or(tag)
-            .unwrap_or_else(|| "HD".to_string());
+            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid));
+        let ws_label = ws_info
+            .map(|w| w.name.as_str())
+            .or(tag.as_deref())
+            .unwrap_or("HD");
+        let ws_px = ws_info.and_then(|w| s.project_icons.get(&w.root).and_then(|o| o.as_ref()));
         row()
             .key(format!("shelf-{key}"))
             .role("button")
@@ -289,7 +291,7 @@ pub(crate) fn sidebar(s: &State, look: &Look) -> El {
             .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                 s.context_menu = Some((p.x, p.y, ContextMenuTarget::SessionTab(idx)));
             })
-            .child(workspace_badge(&ws_label, None, dark))
+            .child(workspace_badge(ws_label, ws_px, dark))
             .child(
                 text(title)
                     .font(LABEL)
