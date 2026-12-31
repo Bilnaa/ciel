@@ -50,10 +50,7 @@ pub(crate) fn sidebar(s: &State, look: &Look) -> El {
             })
             .on_press({
                 let id = id.clone();
-                move |s: &mut State| {
-                    s.active_workspace = Some(id.clone());
-                    s.tab = Tab::Chat;
-                }
+                move |s: &mut State| s.open_workspace(id.clone())
             })
             .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                 s.context_menu = Some((p.x, p.y, ContextMenuTarget::Workspace(id.clone())));

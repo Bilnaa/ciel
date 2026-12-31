@@ -317,31 +317,28 @@ impl HubClient {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
         let mut st = StreamState::default();
+        if let Some(round) = &round {
+            st.started = true;
+            on_event(ChatEvent::Started {
+                round: round.clone(),
+            });
+        }
         let mut outcome = pump_sse(resp, &mut st, &mut on_event).await;
         // The connection broke (or closed) before Done: resume the same round with backoff.
         if let Some(round) = round.as_deref() {
-            for attempt in 0..12u32 {
+            for attempt in 0..RESUME_ATTEMPTS {
                 if st.done {
                     break;
                 }
                 let wait = 300 * u64::from((attempt + 1).min(6));
                 on_event(ChatEvent::Reconnecting {
                     attempt: attempt + 1,
-                    max: 12,
+                    max: RESUME_ATTEMPTS,
                 });
                 tokio::time::sleep(Duration::from_millis(wait)).await;
-                let sent = self
-                    .auth(self.http.get(format!("{}/chat/run/{round}", self.base_url)))
-                    .query(&[("after", st.seen.to_string())])
-                    .send()
-                    .await;
-                match sent {
-                    Ok(r) if r.status().is_success() => {
-                        st.buf.clear();
-                        outcome = pump_sse(r, &mut st, &mut on_event).await;
-                    }
-                    Ok(r) if r.status().as_u16() == 404 => break,
-                    _ => {}
+                match self.follow_round(round, &mut st, &mut on_event).await {
+                    Some(res) => outcome = res,
+                    None => break,
                 }
             }
             if st.done {
@@ -356,7 +353,80 @@ impl HubClient {
         }
         Ok(st.session_id)
     }
+
+    /// Picks up a round started by a process that is gone, from the beginning of its answer.
+    /// A round the hub no longer has ends on `ChatEvent::Error`; `Err` means the hub could not
+    /// be reached, and the round may still be there later.
+    pub async fn resume_chat<F>(&self, round: &str, mut on_event: F) -> Result<Option<String>>
+    where
+        F: FnMut(ChatEvent),
+    {
+        let mut st = StreamState::default();
+        let mut outcome = Ok(());
+        for attempt in 0..RESUME_ATTEMPTS {
+            if attempt > 0 {
+                on_event(ChatEvent::Reconnecting {
+                    attempt,
+                    max: RESUME_ATTEMPTS,
+                });
+                let wait = 300 * u64::from(attempt.min(6));
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            match self.follow_round(round, &mut st, &mut on_event).await {
+                Some(res) => outcome = res,
+                None => {
+                    on_event(ChatEvent::Error {
+                        error: "the rest of this answer is no longer on the hub".to_string(),
+                    });
+                    return Ok(None);
+                }
+            }
+            if st.done {
+                return Ok(st.session_id);
+            }
+        }
+        outcome?;
+        Err(anyhow!(
+            "the hub closed the stream before the end of the answer"
+        ))
+    }
+
+    /// One connection to a round, from the first event not seen yet. `None`: the hub does not
+    /// know the round.
+    async fn follow_round<F>(
+        &self,
+        round: &str,
+        st: &mut StreamState,
+        on_event: &mut F,
+    ) -> Option<Result<()>>
+    where
+        F: FnMut(ChatEvent),
+    {
+        let sent = self
+            .auth(self.http.get(format!("{}/chat/run/{round}", self.base_url)))
+            .query(&[("after", st.seen.to_string())])
+            .send()
+            .await;
+        match sent {
+            Ok(r) if r.status().is_success() => {
+                st.buf.clear();
+                if !st.started {
+                    st.started = true;
+                    on_event(ChatEvent::Started {
+                        round: round.to_string(),
+                    });
+                }
+                Some(pump_sse(r, st, on_event).await)
+            }
+            Ok(r) if r.status().as_u16() == 404 => None,
+            Ok(r) => Some(Err(anyhow!("chat HTTP {}", r.status()))),
+            Err(e) => Some(Err(e.into())),
+        }
+    }
 }
+
+/// Connections tried before a dropped round is reported as lost.
+const RESUME_ATTEMPTS: u32 = 12;
 
 /// Progress through one chat round's SSE stream, kept across reconnects.
 #[derive(Default)]
@@ -367,6 +437,8 @@ struct StreamState {
     seen: usize,
     session_id: Option<String>,
     done: bool,
+    /// `ChatEvent::Started` was emitted.
+    started: bool,
 }
 
 async fn pump_sse<F>(resp: reqwest::Response, st: &mut StreamState, on_event: &mut F) -> Result<()>

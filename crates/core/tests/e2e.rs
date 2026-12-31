@@ -375,6 +375,7 @@ async fn test_client_resumes_chat_stream_after_drop() {
                     ChatEvent::Delta { content } => format!("delta:{content}"),
                     ChatEvent::Done { .. } => "done".to_string(),
                     ChatEvent::Reconnecting { attempt, .. } => format!("reconnecting:{attempt}"),
+                    ChatEvent::Started { round } => format!("started:{round}"),
                     other => format!("{other:?}"),
                 });
             },
@@ -385,6 +386,7 @@ async fn test_client_resumes_chat_stream_after_drop() {
     assert_eq!(
         events,
         vec![
+            "started:r1".to_string(),
             "delta:hel".to_string(),
             "reconnecting:1".to_string(),
             "delta:lo".to_string(),

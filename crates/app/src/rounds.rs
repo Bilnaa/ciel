@@ -12,6 +12,9 @@ use rune::{TextEdit, Waker};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
+/// How often an answer being written is saved.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Asks the window for a frame.
 fn wake(waker: &Mutex<Option<Waker>>) {
     if let Ok(g) = waker.lock() {
@@ -163,6 +166,7 @@ impl State {
             return;
         };
         let round = self.rounds.remove(at);
+        self.forget_round(key);
         if let Some(abort) = round.abort {
             abort.abort();
         }
@@ -177,6 +181,52 @@ impl State {
             }
         });
         self.persist();
+    }
+
+    /// The session's answer is over: a restart has nothing to pick up.
+    fn forget_round(&mut self, key: &str) {
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.key == key) {
+            sess.round = None;
+        }
+    }
+
+    /// Picks up the answers the previous process left unfinished: the hub went on without it.
+    pub(crate) fn resume_rounds(&mut self) {
+        let Some(client) = self.client() else {
+            return;
+        };
+        let left: Vec<(String, String)> = self
+            .sessions
+            .iter()
+            .filter_map(|s| Some((s.key.clone(), s.round.clone()?)))
+            .collect();
+        for (session, round) in left {
+            self.last_round += 1;
+            let id = self.last_round;
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            let hub = client.clone();
+            let handle = self.rt.spawn(async move {
+                let res = hub
+                    .resume_chat(&round, |ev| {
+                        let _ = tx.send(UiEvent::Round(id, ev));
+                        wake(&waker);
+                    })
+                    .await;
+                let _ = tx.send(UiEvent::RoundOver(id, res.map_err(|e| e.to_string())));
+                wake(&waker);
+            });
+            self.rounds.push(Round {
+                id,
+                session,
+                client: client.clone(),
+                abort: Some(handle.abort_handle()),
+                started: None,
+                saved: std::time::Instant::now(),
+                status: "Resuming".to_string(),
+                approvals: Vec::new(),
+            });
+        }
     }
 
     /// Last message of a session, the one its round writes; `None` once it was closed.
@@ -211,8 +261,12 @@ impl State {
             sess.agent = agent.clone();
             if sess.messages.is_empty() {
                 sess.title = prompt.chars().take(34).collect();
-                sess.updated_at = now_ts();
             }
+            // Writing in a settled or snoozed session brings it back to the active list.
+            sess.settled_at = None;
+            sess.snoozed_until = None;
+            sess.updated_at = now_ts();
+            sess.round = None;
             sess.workspace_id = ws.clone();
             let next_id = sess.messages.len();
             let message = |id: usize, role: &str, content: String| Message {
@@ -273,7 +327,8 @@ impl State {
             session: session_key,
             client,
             abort: Some(handle.abort_handle()),
-            started: std::time::Instant::now(),
+            started: Some(std::time::Instant::now()),
+            saved: std::time::Instant::now(),
             status: "Thinking".to_string(),
             approvals: Vec::new(),
         });
@@ -285,6 +340,8 @@ impl State {
             return;
         };
         if let ChatEvent::Error { error } = ev {
+            let key = self.rounds[at].session.clone();
+            self.forget_round(&key);
             self.round_over(id, Err(error));
             return;
         }
@@ -323,13 +380,29 @@ impl State {
             _ => "Thinking".to_string(),
         };
         self.rounds[at].status = status;
-        if matches!(ev, ChatEvent::Reconnecting { .. }) {
-            self.persist();
+        // The answer is also saved as it comes: the hub may restart too.
+        let save = matches!(
+            ev,
+            ChatEvent::Reconnecting { .. } | ChatEvent::Started { .. }
+        ) || self.rounds[at].saved.elapsed() >= SAVE_EVERY;
+        if save {
+            self.rounds[at].saved = std::time::Instant::now();
+        }
+        if let ChatEvent::Started { round } = &ev {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| s.key == key) {
+                sess.round = Some(round.clone());
+            }
         }
         let Some(last) = self.answer_of(&key) else {
             return;
         };
         match ev {
+            // What was saved of this answer is about to be said again.
+            ChatEvent::Started { .. } => {
+                last.content.clear();
+                last.reasoning.clear();
+                last.tools.clear();
+            }
             ChatEvent::Delta { content } => last.content.push_str(&content),
             ChatEvent::ToolStart {
                 call_id,
@@ -383,6 +456,9 @@ impl State {
             | ChatEvent::Approval { .. }
             | ChatEvent::ApprovalOver { .. } => {}
         }
+        if save {
+            self.persist();
+        }
     }
 
     /// Answers a request of the open session.
@@ -423,11 +499,12 @@ impl State {
                 let sess = self.sessions.iter_mut().find(|s| s.key == round.session);
                 let mut title_for = None;
                 if let Some(sess) = sess {
+                    sess.round = None;
                     if sid.is_some() {
                         sess.session_id = sid;
                     }
                     if let Some(last) = sess.messages.last_mut() {
-                        last.duration_s = round.started.elapsed().as_secs_f64();
+                        last.duration_s = round.started.map_or(0.0, |t| t.elapsed().as_secs_f64());
                         last.complete = true;
                         last.media = split_media(&last.content).1;
                     }

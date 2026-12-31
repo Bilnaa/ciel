@@ -134,6 +134,7 @@ async fn requests_are_relayed_answered_and_expire() {
             .unwrap()
             .unwrap()
     };
+    assert!(matches!(next().await, ChatEvent::Started { .. }));
     for want in ["one", "gone", "slow"] {
         let ChatEvent::Approval { id, choices, .. } = next().await else {
             panic!("expected a request");

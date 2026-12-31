@@ -280,7 +280,7 @@ async fn main() -> Result<()> {
                         ChatEvent::Approval { command, .. } => {
                             eprintln!("\n[approval needed, answer in the Ciel app] {command}");
                         }
-                        ChatEvent::ApprovalOver { .. } => {}
+                        ChatEvent::ApprovalOver { .. } | ChatEvent::Started { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
                         ChatEvent::Reconnecting { attempt, max } => {
@@ -331,7 +331,7 @@ async fn main() -> Result<()> {
                         ChatEvent::Approval { command, .. } => {
                             eprintln!("\n[approval needed, answer in the Ciel app] {command}");
                         }
-                        ChatEvent::ApprovalOver { .. } => {}
+                        ChatEvent::ApprovalOver { .. } | ChatEvent::Started { .. } => {}
                         ChatEvent::Done { .. } => println!(),
                         ChatEvent::Error { error } => eprintln!("\nError: {error}"),
                         ChatEvent::Reconnecting { attempt, max } => {

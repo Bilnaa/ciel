@@ -270,6 +270,7 @@ impl State {
         st.sync_media();
         st.sync_titles();
         st.wake_due_snoozes(now_ts());
+        st.resume_rounds();
         st.auto_settle_sessions(now_ts());
         // Workspace logos are read from disk before the hub answers, so a restart shows the
         // project's logo in the sidebar, the tabs and the session header straight away.
@@ -308,7 +309,12 @@ impl State {
             last_agent: self.last_agent.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
-            let _ = std::fs::write(path, json);
+            // Renamed into place: quitting halfway must not leave a cut file, which would read
+            // as no session at all at the next launch.
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 
@@ -677,9 +683,7 @@ impl State {
                         .is_some_and(|ob| ob.step == 2 && ob.busy);
                     let mounted_ws_id = ws.id.clone();
                     self.mounted_id = Some(ws.id.clone());
-                    if !self.remounting.remove(&ws.id) {
-                        self.active_workspace = Some(ws.id.clone());
-                    }
+                    let relaunch = self.remounting.remove(&ws.id);
                     self.status = format!("Mounted {}", ws.name);
                     if !self.project_icons.contains_key(&ws.root) {
                         let px = load_project_pixels(&ws.root);
@@ -692,7 +696,12 @@ impl State {
                     self.workspaces.sort_by(|a, b| a.id.cmp(&b.id));
                     self.persist();
                     if onboard_mount {
+                        self.active_workspace = Some(mounted_ws_id.clone());
                         self.onboarding_after_folder(Some(mounted_ws_id));
+                    } else if !relaunch {
+                        let tab = self.tab;
+                        self.open_workspace(mounted_ws_id);
+                        self.tab = tab;
                     }
                 }
                 UiEvent::Mounted(Err(e)) => {

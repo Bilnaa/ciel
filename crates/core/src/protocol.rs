@@ -195,6 +195,11 @@ pub enum ChatEvent {
     Error {
         error: String,
     },
+    /// Emitted by the client only, before the events of a round: the id `resume_chat` takes.
+    /// The events that follow start from the beginning of the answer.
+    Started {
+        round: String,
+    },
     /// Emitted by the client only, between reconnection attempts: the stream dropped and we
     /// are fetching the rest of the round from the hub. Never sent by the hub.
     Reconnecting {
